@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.2ez4gcx/sketchup-mcp",
   "title": "SketchUp MCP",
-  "description": "Let AI work in SketchUp: rooms, tagging, real-surface takeoff, checks, scenes, furniture, renders.",
-  "version": "1.7.0",
+  "description": "Let AI work in SketchUp: rooms furnished in one step, tagging, takeoff, checks, scenes, renders.",
+  "version": "1.8.0",
   "websiteUrl": "https://github.com/2ez4gcx/sketchup-mcp",
   "repository": {
     "url": "https://github.com/2ez4gcx/sketchup-mcp",
@@ -12,7 +12,7 @@
   },
   "icons": [
     {
-      "src": "https://raw.githubusercontent.com/2ez4gcx/sketchup-mcp/v1.7.0/mcpb/icon.png",
+      "src": "https://raw.githubusercontent.com/2ez4gcx/sketchup-mcp/v1.8.0/mcpb/icon.png",
       "mimeType": "image/png",
       "sizes": [
         "512x512"
@@ -22,9 +22,9 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/2ez4gcx/sketchup-mcp/releases/download/v1.7.0/sketchup-mcp-1.7.0.mcpb",
-      "version": "1.7.0",
-      "fileSha256": "094be6d02a9a82180c9374733c83a750ca8a0a5ce6972496f2e909b0415e2a6f",
+      "identifier": "https://github.com/2ez4gcx/sketchup-mcp/releases/download/v1.8.0/sketchup-mcp-1.8.0.mcpb",
+      "version": "1.8.0",
+      "fileSha256": "f60b957bb29ff52072e3efab7f79d0c6cda673e5f14a3e9c592540fbfa89a2a9",
       "transport": {
         "type": "stdio"
       },

@@ -107,3 +107,13 @@ ADVANCED (Claude will use run_ruby - read the code carefully before you allow it
 - Rename every component whose name contains "Chair" to "Seat".
 - List the faces with no material on tag "Walls".
   -> The whole run_ruby snippet is one Undo step: if the result is wrong, say "undo the last step".
+
+FURNISH A ROOM WITHOUT BEING A DESIGNER (1.8)
+  - I am not an architect. My living room is 6 m by 4.5 m; the door is on the left wall near the corner, and the
+    right wall is all glass. Propose the furniture, explain your choices, and wait for my answer before building.
+  - Build that living room in the Japandi style and show me a picture from the door.
+  - Furnish the master bedroom (5 x 4.2 m, door at the left of the bottom wall, a 2.4 m window opposite) with a
+    1.8 m bed. Then tell me what you assumed.
+  - The wardrobe is too big: make it 1.8 m wide and move it to the wall next to the door.
+  - Furnish the bathroom 2.4 x 1.8 m, then list the passages that are under 600 mm.
+  - Give me the furniture list of the whole flat by room, with quantities.

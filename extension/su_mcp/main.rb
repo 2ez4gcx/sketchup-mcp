@@ -23,7 +23,7 @@ end
 
 module KhuongDoan
   module SuMcp
-    VERSION      = '1.7.0'.freeze
+    VERSION      = '1.8.0'.freeze
     HOST         = '127.0.0.1'.freeze
     DEFAULT_PORT = 9876
     IN_TO_MM     = 25.4
@@ -328,7 +328,7 @@ module KhuongDoan
       ping model_info list_tags list_components list_materials selection_info
       quantity_takeoff measure_tags create_box create_shape create_lines insert_component
       transform_entities set_material set_tag create_tags make_group delete_entities select_entities
-      create_room check_model create_scenes check_design export_for_render insert_furniture
+      create_room check_model create_scenes check_design export_for_render insert_furniture furnish
       set_view export_png export_file save_model open_model new_model undo run_ruby
     ].freeze
 
@@ -3818,18 +3818,31 @@ module KhuongDoan
     # Built round the origin with the front towards -Y and the floor at z = 0, then placed. After the furniture library
     # made for a showroom project. mm; one Undo step.
     # ------------------------------------------------------------------
-    FW_TYPES = %w[sofa_track_arm swivel_lounge_chair round_glass_coffee_table potted_tree_ficus pillow].freeze
+    FW_TYPES = %w[sofa_track_arm swivel_lounge_chair round_glass_coffee_table potted_tree_ficus pillow
+                  bed nightstand wardrobe dining_table dining_chair bar_stool kitchen_run kitchen_island tv_unit rug
+                  floor_lamp pendant_lamp toilet vanity shower desk curtain wall_art].freeze
+    # roles of the home furniture (1.8): default colour, and default material names in both languages
+    FW_HOME = {
+      'wood' => ['#b08a62', 'Wood oak', 'Gỗ sồi'], 'wood_dark' => ['#4a3a2e', 'Wood dark', 'Gỗ tối màu'],
+      'front' => ['#e9e6df', 'Lacquer warm white', 'Sơn trắng ấm'], 'stone' => ['#dcd9d2', 'Stone light', 'Đá sáng màu'],
+      'linen' => ['#f1eee8', 'Linen white', 'Vải lanh trắng'], 'duvet' => ['#d9d3c7', 'Linen sand', 'Vải lanh màu cát'],
+      'throw' => ['#8a7a66', 'Wool taupe', 'Len nâu xám'], 'ceramic' => ['#f4f3ef', 'Sanitary ceramic', 'Sứ vệ sinh'],
+      'mirror' => ['#c9d6da', 'Mirror', 'Gương'], 'steel' => ['#b9bcbf', 'Stainless steel', 'Inox'],
+      'screen' => ['#151617', 'Glass black', 'Kính đen'], 'rug' => ['#cfc8bb', 'Rug wool', 'Thảm len'],
+      'shade' => ['#f3ead8', 'Lamp shade', 'Chụp đèn'], 'curtain' => ['#e6e1d8', 'Curtain sheer', 'Rèm voan'],
+      'canvas' => ['#efe9dd', 'Canvas', 'Vải canvas']
+    }.freeze
     FW_SMOOTH = 12 # Geom::PolygonMesh::AUTO_SOFTEN | SMOOTH_SOFT_EDGES
     FW_COLORS = { 'fabric' => '#968f88', 'metal' => '#2d2d2d', 'glass' => '#cde4e4', 'pot' => '#e8e6e0', 'soil' => '#3e2e22',
                   'bark' => '#604a36', 'leaf' => '#3a6830', 'pillow' => '#e2d8c4', 'pillow2' => '#b09678', 'paper' => '#eeece4',
-                  'paper2' => '#a82c28' }.freeze
+                  'paper2' => '#a82c28' }.merge(Hash[FW_HOME.map { |k, v| [k, v[0]] }]).freeze
     FW_NAMES = {
       'en' => { 'fabric' => 'Fabric warm grey', 'metal' => 'Metal black', 'glass' => 'Glass clear', 'pot' => 'Ceramic white',
                 'soil' => 'Soil', 'bark' => 'Bark', 'leaf' => 'Leaf green', 'pillow' => 'Fabric cream', 'pillow2' => 'Fabric caramel',
-                'paper' => 'Paper white', 'paper2' => 'Paper red' },
+                'paper' => 'Paper white', 'paper2' => 'Paper red' }.merge(Hash[FW_HOME.map { |k, v| [k, v[1]] }]),
       'vi' => { 'fabric' => 'Vải xám ấm', 'metal' => 'Kim loại đen', 'glass' => 'Kính trong', 'pot' => 'Gốm trắng',
                 'soil' => 'Đất trồng', 'bark' => 'Vỏ cây', 'leaf' => 'Lá xanh', 'pillow' => 'Vải kem', 'pillow2' => 'Vải nâu caramel',
-                'paper' => 'Giấy trắng', 'paper2' => 'Giấy đỏ' }
+                'paper' => 'Giấy trắng', 'paper2' => 'Giấy đỏ' }.merge(Hash[FW_HOME.map { |k, v| [k, v[2]] }])
     }.freeze
     FW_WORDS = {
       'en' => { 'leg' => 'leg', 'base' => 'base', 'arm' => 'arm', 'back' => 'back', 'seat' => 'seat cushion',
@@ -3837,13 +3850,28 @@ module KhuongDoan
                 'shell' => 'shell', 'top' => 'glass top', 'foot' => 'foot', 'bracket' => 'bracket', 'magazine' => 'magazine',
                 'pot' => 'pot', 'soil' => 'soil', 'trunk' => 'trunk', 'branch' => 'branch', 'leaf' => 'Ficus leaf',
                 'sofa_track_arm' => 'Sofa', 'swivel_lounge_chair' => 'Swivel lounge chair',
-                'round_glass_coffee_table' => 'Round glass coffee table', 'potted_tree_ficus' => 'Ficus tree' },
+                'round_glass_coffee_table' => 'Round glass coffee table', 'potted_tree_ficus' => 'Ficus tree',
+                'tv_unit' => 'TV unit', 'lamp_base' => 'lamp base', 'wall_unit' => 'wall unit',
+                'wall_door' => 'wall unit door', 'rose' => 'ceiling rose', 'light' => 'light strip' },
       'vi' => { 'leg' => 'chân', 'base' => 'đế', 'arm' => 'tay', 'back' => 'lưng', 'seat' => 'nệm ngồi',
                 'back_cushion' => 'nệm tựa', 'pillow' => 'gối', 'swivel' => 'bầu xoay', 'column' => 'trụ',
                 'shell' => 'vỏ ghế', 'top' => 'mặt kính', 'foot' => 'chân đế', 'bracket' => 'tay đỡ', 'magazine' => 'tạp chí',
                 'pot' => 'chậu', 'soil' => 'đất', 'trunk' => 'thân', 'branch' => 'cành', 'leaf' => 'Lá cây ficus',
                 'sofa_track_arm' => 'Sofa', 'swivel_lounge_chair' => 'Ghế xoay', 'round_glass_coffee_table' => 'Bàn trà kính tròn',
-                'potted_tree_ficus' => 'Cây ficus' }
+                'potted_tree_ficus' => 'Cây ficus',
+                'bed' => 'Giường', 'nightstand' => 'Tab đầu giường', 'wardrobe' => 'Tủ áo', 'dining_table' => 'Bàn ăn',
+                'dining_chair' => 'Ghế ăn', 'bar_stool' => 'Ghế bar', 'kitchen_run' => 'Tủ bếp', 'kitchen_island' => 'Đảo bếp',
+                'tv_unit' => 'Kệ TV', 'rug' => 'thảm', 'floor_lamp' => 'Đèn cây', 'pendant_lamp' => 'Đèn thả', 'toilet' => 'Bồn cầu',
+                'vanity' => 'Tủ lavabo', 'shower' => 'Buồng tắm đứng', 'desk' => 'Bàn làm việc', 'curtain' => 'rèm',
+                'wall_art' => 'Tranh treo tường', 'frame' => 'khung', 'headboard' => 'đầu giường', 'mattress' => 'nệm',
+                'duvet' => 'chăn', 'throw' => 'khăn phủ', 'body' => 'thùng tủ', 'drawer' => 'ngăn kéo', 'handle' => 'tay nắm',
+                'lamp_base' => 'chân đèn', 'shade' => 'chụp đèn', 'plinth' => 'chân tủ', 'door' => 'cánh', 'apron' => 'giằng',
+                'fridge' => 'tủ lạnh', 'joint' => 'khe', 'worktop' => 'mặt đá', 'sink' => 'chậu rửa', 'bowl' => 'lòng chậu',
+                'tap' => 'vòi', 'hob' => 'bếp từ', 'ring' => 'vùng nấu', 'splashback' => 'ốp tường bếp', 'wall_unit' => 'tủ trên',
+                'wall_door' => 'cánh tủ trên', 'light' => 'đèn hắt', 'hood' => 'hút mùi', 'panel' => 'tấm ốp', 'screen' => 'màn hình',
+                'vase' => 'bình', 'book' => 'sách', 'border' => 'viền', 'rose' => 'đế trần', 'cord' => 'dây',
+                'cistern' => 'két nước', 'button' => 'nút xả', 'basin' => 'chậu', 'mirror' => 'gương', 'tray' => 'khay tắm',
+                'glass' => 'kính', 'head' => 'bát sen', 'rail' => 'thanh treo', 'canvas' => 'tranh', 'motif' => 'họa tiết', 'tabletop' => 'mặt bàn', 'lid' => 'nắp' }
     }.freeze
 
     def self.fw_pt(x, y, z)
@@ -4202,7 +4230,315 @@ module KhuongDoan
       count
     end
 
-    def self.cmd_insert_furniture(p)
+    # ------------------------------------------------------------------
+    # The furniture of a home (1.8): beds, storage, tables and chairs, a kitchen, sanitary ware, lamps, curtains.
+    # Same conventions as above: built round the origin, floor at z = 0, front towards -Y, back (the wall side) at +Y.
+    # ------------------------------------------------------------------
+
+    # A board or a carcass with eased edges (a small chamfer that catches the light): 108 triangles.
+    def self.fw_board(ents, name, material, mn, mx, r = 3.0)
+      hx = (mx[0] - mn[0]) / 2.0
+      hy = (mx[1] - mn[1]) / 2.0
+      hz = (mx[2] - mn[2]) / 2.0
+      v, f = fw_rounded_box_mesh(hx, hy, hz, [r, hx * 0.45, hy * 0.45, hz * 0.45].min, 1)
+      g = fw_mesh(ents, name, material, v, f)
+      g.transform!(Geom::Transformation.translation(fw_pt((mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0, (mn[2] + mx[2]) / 2.0)))
+      g
+    end
+
+    # Cabinet fronts along x from xa to xb, about `module_w` wide each, with 3 mm joints: the number of fronts.
+    def self.fw_fronts(ents, name, material, xa, xb, y_face, z0, z1, module_w, t = 19.0)
+      n = [((xb - xa) / module_w).round, 1].max
+      w = (xb - xa) / n
+      n.times do |i|
+        fw_board(ents, "#{name} #{i + 1}", material, [xa + i * w + 1.5, y_face, z0], [xa + (i + 1) * w - 1.5, y_face + t, z1], 2)
+      end
+      n
+    end
+
+    # A pillow standing at (x, y), its foot at z, leaning back by `lean` degrees, turned by yaw.
+    def self.fw_place_pillow(ents, name, material, w, h, t, x, y, z, lean, yaw = 0)
+      v, f = fw_pillow_mesh(w, h, t)
+      g = fw_mesh(ents, name, material, v, f)
+      g.transform!(Geom::Transformation.translation(fw_pt(x, y, z + h / 2.0)) * Geom::Transformation.rotation(ORIGIN, Z_AXIS, yaw.degrees) *
+                   Geom::Transformation.rotation(ORIGIN, X_AXIS, -lean.degrees))
+      g
+    end
+
+    # Bed: w x l is the mattress; platform, mattress, duvet, pillows, a throw, an upholstered headboard hh high at +Y.
+    def self.fw_bed(e, w, l, hh, mat, words)
+      x0 = -w / 2.0
+      x1 = w / 2.0
+      y0 = -l / 2.0
+      y1 = l / 2.0
+      [[x0 + 60, y0 + 60], [x1 - 60, y0 + 60], [x0 + 60, y1 - 60], [x1 - 60, y1 - 60]].each_with_index do |(x, y), i|
+        fw_board(e, "#{words['leg']} #{i + 1}", mat['wood_dark'], [x - 30, y - 30, 0], [x + 30, y + 30, 130], 4)
+      end
+      fw_board(e, words['frame'], mat['wood'], [x0 - 45, y0 - 45, 120], [x1 + 45, y1, 290], 10)
+      fw_rounded_box(e, words['headboard'], mat['fabric'], [x0 - 70, y1 - 10, 60], [x1 + 70, y1 + 70, hh], 28)
+      fw_rounded_box(e, words['mattress'], mat['linen'], [x0, y0, 280], [x1, y1 - 12, 510], 55)
+      fw_rounded_box(e, words['duvet'], mat['duvet'], [x0 - 18, y0 - 12, 430], [x1 + 18, y1 - 640, 560], 48)
+      fw_rounded_box(e, words['throw'], mat['throw'], [x0 - 24, y0 - 16, 520], [x1 + 24, y0 + 430, 575], 22)
+      n = w >= 1500 ? 2 : 1
+      pw = [(w - 80) / n - 40, 700].min
+      n.times do |i|
+        cx = n == 1 ? 0 : (i.zero? ? -w / 4.0 : w / 4.0)
+        fw_place_pillow(e, "#{words['pillow']} #{i + 1}", mat['linen'], pw, 420, 170, cx, y1 - 190, 500, 22)
+        fw_place_pillow(e, "#{words['pillow']} #{n + i + 1}", mat['pillow'], pw * 0.78, 380, 150, cx, y1 - 330, 505, 26)
+      end
+      fw_place_pillow(e, "#{words['pillow']} #{2 * n + 1}", mat['pillow2'], 420, 300, 130, 0, y1 - 450, 520, 30) if n == 2
+    end
+
+    # Bedside table with two drawers; decor = a table lamp on it.
+    def self.fw_nightstand(e, w, d, h, mat, words, decor)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      [[x0 + 35, y0 + 35], [-x0 - 35, y0 + 35], [x0 + 35, -y0 - 35], [-x0 - 35, -y0 - 35]].each_with_index do |(x, y), i|
+        fw_board(e, "#{words['leg']} #{i + 1}", mat['metal'], [x - 12, y - 12, 0], [x + 12, y + 12, 130], 2)
+      end
+      fw_board(e, words['body'], mat['wood'], [x0, y0 + 16, 125], [-x0, -y0, h], 5)
+      zm = (125 + h) / 2.0
+      [[129, zm - 2], [zm + 2, h - 6]].each_with_index do |(za, zb), i|
+        fw_board(e, "#{words['drawer']} #{i + 1}", mat['front'], [x0 + 4, y0, za], [-x0 - 4, y0 + 19, zb], 2)
+        fw_board(e, "#{words['handle']} #{i + 1}", mat['metal'], [-60, y0 - 14, zb - 30], [60, y0, zb - 20], 2)
+      end
+      fw_table_lamp(e, 0, 20, h, mat, words) if decor
+    end
+
+    def self.fw_table_lamp(e, x, y, z, mat, words)
+      fw_lathe(e, words['lamp_base'], mat['metal'], x, y, [[0, z], [75, z], [70, z + 14], [12, z + 22], [10, z + 260], [0, z + 260]], 32)
+      fw_lathe(e, words['shade'], mat['shade'], x, y, [[0, z + 250], [125, z + 250], [150, z + 450], [0, z + 450]], 40)
+    end
+
+    # Wardrobe with hinged doors about 500 wide, tall handles at the meeting stiles, a recessed plinth.
+    def self.fw_wardrobe(e, w, d, h, mat, words)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      fw_board(e, words['plinth'], mat['wood_dark'], [x0 + 15, y0 + 55, 0], [-x0 - 15, -y0, 82], 2)
+      fw_board(e, words['body'], mat['wood'], [x0, y0 + 20, 80], [-x0, -y0, h], 4)
+      n = fw_fronts(e, words['door'], mat['front'], x0, -x0, y0, 84, h - 3, 500)
+      dw = w / n
+      n.times do |i|
+        hx = x0 + (i.even? ? (i + 1) * dw - 38 : i * dw + 38)
+        hx = x0 + (i + 1) * dw - 38 if n == 1
+        fw_board(e, "#{words['handle']} #{i + 1}", mat['metal'], [hx - 7, y0 - 22, 950], [hx + 7, y0, 1250], 3)
+      end
+    end
+
+    def self.fw_dining_table(e, w, d, h, mat, words)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      fw_rounded_box(e, words['tabletop'], mat['wood'], [x0, y0, h - 38], [-x0, -y0, h], 12)
+      [[x0 + 110, y0 + 90], [-x0 - 110, y0 + 90], [x0 + 110, -y0 - 90], [-x0 - 110, -y0 - 90]].each_with_index do |(x, y), i|
+        fw_board(e, "#{words['leg']} #{i + 1}", mat['wood_dark'], [x - 32, y - 32, 0], [x + 32, y + 32, h - 38], 6)
+      end
+      fw_board(e, words['apron'], mat['wood_dark'], [x0 + 130, y0 + 110, h - 110], [-x0 - 130, -y0 - 110, h - 38], 3)
+    end
+
+    # Upholstered dining chair 460 x 520, seat at 470, back to h. Front (the knees) at -Y.
+    def self.fw_dining_chair(e, h, mat, words)
+      [[-190, -210], [190, -210], [-190, 215], [190, 215]].each_with_index do |(x, y), i|
+        fw_board(e, "#{words['leg']} #{i + 1}", mat['wood_dark'], [x - 16, y - 16, 0], [x + 16, y + 16, i < 2 ? 420 : 470], 3)
+      end
+      fw_rounded_box(e, words['seat'], mat['fabric'], [-225, -245, 400], [225, 225, 475], 26)
+      fw_rounded_box(e, words['back'], mat['fabric'], [-215, 185, 440], [215, 250, h], 26, Geom::Transformation.rotation(ORIGIN, X_AXIS, -6.degrees))
+    end
+
+    def self.fw_bar_stool(e, h, mat, words)
+      fw_lathe(e, words['base'], mat['metal'], 0, 0, [[0, 0], [205, 0], [200, 10], [30, 26], [0, 26]], 40)
+      fw_lathe(e, words['column'], mat['metal'], 0, 0, [[0, 20], [22, 20], [22, h - 70], [0, h - 70]], 20)
+      fw_lathe(e, words['foot'], mat['metal'], 0, 0, [[0, 290], [165, 290], [165, 304], [0, 304]], 32)
+      fw_lathe(e, words['seat'], mat['fabric'], 0, 0, fw_rounded_cyl(185, h - 75, h, 28))
+    end
+
+    # Kitchen run against the wall at +Y: base units with a worktop, sink and hob, a splashback, wall units and a hood;
+    # opt fridge = 'left' / 'right' puts a tall fridge at that end. h = the top of the wall units.
+    def self.fw_kitchen_run(e, w, d, h, mat, words, opt)
+      x0 = -w / 2.0
+      x1 = w / 2.0
+      y0 = -d / 2.0
+      y1 = d / 2.0
+      xa = x0
+      xb = x1
+      fridge = opt['fridge'].to_s
+      if %w[left right].include?(fridge) && w >= 1900
+        fa = fridge == 'left' ? x0 : x1 - 700
+        xa += 700 if fridge == 'left'
+        xb -= 700 if fridge == 'right'
+        fw_board(e, words['fridge'], mat['steel'], [fa + 4, y0 + 10, 0], [fa + 696, y1, [2000, h].min], 12)
+        fw_board(e, "#{words['fridge']} #{words['joint']}", mat['metal'], [fa + 10, y0 + 6, 1090], [fa + 690, y0 + 12, 1098], 1)
+        hx = fridge == 'left' ? fa + 640 : fa + 60
+        [[420, 1040], [1150, 1700]].each_with_index do |(za, zb), i|
+          fw_board(e, "#{words['handle']} F#{i + 1}", mat['metal'], [hx - 8, y0 - 22, za], [hx + 8, y0 + 10, zb], 3)
+        end
+      end
+      top = 880.0
+      fw_board(e, words['plinth'], mat['wood_dark'], [xa, y0 + 60, 0], [xb, y1, 102], 2)
+      fw_board(e, words['body'], mat['wood'], [xa, y0 + 20, 100], [xb, y1, top - 38], 3)
+      fw_board(e, words['joint'], mat['metal'], [xa + 2, y0 + 8, top - 78], [xb - 2, y0 + 20, top - 38], 1) # shadow gap under the worktop
+      fw_fronts(e, words['door'], mat['front'], xa, xb, y0, 104, top - 80, 600)
+      fw_board(e, words['worktop'], mat['stone'], [xa, y0 - 18, top - 38], [xb, y1, top], 5)
+      len = xb - xa
+      sx = xa + [len * 0.28, 420].max
+      hx = xb - [len * 0.28, 420].max
+      hx = nil if len < 1500
+      if opt['sink'] != false
+        fw_board(e, words['sink'], mat['steel'], [sx - 270, -190, top - 2], [sx + 270, 200, top + 3], 2)
+        fw_board(e, "#{words['sink']} #{words['bowl']}", mat['metal'], [sx - 235, -160, top + 1], [sx + 235, 150, top + 4], 2)
+        fw_tube(e, words['tap'], mat['steel'], [[sx, 245, top], [sx, 245, top + 260], [sx, 215, top + 315], [sx, 130, top + 325], [sx, 85, top + 280]],
+                [13, 12, 11, 11, 11], 12)
+      end
+      if hx && opt['hob'] != false
+        fw_board(e, words['hob'], mat['screen'], [hx - 290, -245, top], [hx + 290, 245, top + 6], 2)
+        [[-145, -110, 75], [145, -110, 95], [-145, 115, 95], [145, 115, 75]].each_with_index do |(dx, dy, r), i|
+          fw_lathe(e, "#{words['ring']} #{i + 1}", mat['steel'], hx + dx, dy, [[0, top + 6], [r, top + 6], [r, top + 7.5], [0, top + 7.5]], 32)
+        end
+      end
+      return if opt['wall_cabinets'] == false || h < 1900
+      fw_board(e, words['splashback'], mat['stone'], [xa, y1 - 12, top], [xb, y1, 1480], 2)
+      fw_board(e, words['wall_unit'], mat['wood'], [xa, y1 - 340, 1480], [xb, y1, h], 3)
+      fw_fronts(e, words['wall_door'], mat['front'], xa, xb, y1 - 360, 1484, h - 3, 600)
+      fw_board(e, words['light'], mat['shade'], [xa + 30, y1 - 300, 1474], [xb - 30, y1 - 270, 1480], 1)
+      fw_board(e, words['hood'], mat['steel'], [hx - 300, y1 - 500, 1420], [hx + 300, y1, 1480], 4) if hx && opt['hob'] != false
+    end
+
+    # Island: storage towards +Y, an overhang for stools at -Y.
+    def self.fw_kitchen_island(e, w, d, h, mat, words)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      fw_board(e, words['plinth'], mat['wood_dark'], [x0 + 30, y0 + 330, 0], [-x0 - 30, -y0 - 50, 102], 2)
+      fw_board(e, words['body'], mat['wood'], [x0, y0 + 280, 100], [-x0, -y0 - 20, h - 40], 3)
+      fw_fronts(e, words['door'], mat['front'], x0, -x0, -y0 - 20, 104, h - 80, 600)
+      fw_board(e, words['panel'], mat['front'], [x0 + 2, y0 + 262, 104], [-x0 - 2, y0 + 281, h - 44], 2)
+      fw_board(e, words['worktop'], mat['stone'], [x0 - 25, y0, h - 40], [-x0 + 25, -y0, h], 5)
+    end
+
+    # Low media console hung at 220, a wall panel behind and a screen; decor = a vase and books on it.
+    def self.fw_tv_unit(e, w, d, h, mat, words, opt, decor)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      y1 = d / 2.0
+      fw_board(e, words['body'], mat['wood'], [x0, y0 + 18, 220], [-x0, y1, h], 4)
+      fw_fronts(e, words['door'], mat['front'], x0, -x0, y0, 224, h - 22, w / [(w / 600).round, 2].max)
+      fw_board(e, words['tabletop'], mat['wood'], [x0 - 8, y0 - 6, h - 20], [-x0 + 8, y1, h], 3)
+      return if opt['tv'] == false
+      tw = [1450.0, w - 300].min
+      th = tw * 0.5625
+      zc = 1150.0
+      zc = h + 110 + th / 2 if zc - th / 2 < h + 110 # a tall console: the screen stays above it
+      pw = [tw / 2 + 180, w / 2.0].min
+      fw_board(e, words['panel'], mat['wood_dark'], [-pw, y1 - 22, h + 40], [pw, y1, zc + th / 2 + 260], 3)
+      fw_board(e, words['screen'], mat['screen'], [-tw / 2, y1 - 62, zc - th / 2], [tw / 2, y1 - 22, zc + th / 2], 6)
+      return unless decor
+      fw_lathe(e, words['vase'], mat['ceramic'], x0 + 190, 0, [[0, h], [45, h], [80, h + 90], [70, h + 200], [34, h + 260], [38, h + 290], [0, h + 290]], 32)
+      [[0, 34, mat['pillow2']], [34, 62, mat['canvas']], [62, 84, mat['throw']]].each_with_index do |(za, zb, m), i|
+        b = fw_board(e, "#{words['book']} #{i + 1}", m, [-x0 - 420, -110, h + za], [-x0 - 160, 70, h + zb], 2)
+        b.transform!(Geom::Transformation.rotation(fw_pt(-x0 - 290, 0, 0), Z_AXIS, (i * 7 - 6).degrees))
+      end
+    end
+
+    def self.fw_rug(e, w, d, mat, words)
+      fw_board(e, words['rug'], mat['rug'], [-w / 2.0, -d / 2.0, 0], [w / 2.0, d / 2.0, 12], 5)
+      fw_board(e, words['border'], mat['pillow'], [-w / 2.0 + 90, -d / 2.0 + 90, 11], [w / 2.0 - 90, d / 2.0 - 90, 13.5], 1)
+    end
+
+    def self.fw_floor_lamp(e, h, mat, words)
+      fw_lathe(e, words['lamp_base'], mat['metal'], 0, 0, [[0, 0], [160, 0], [155, 14], [14, 22], [0, 22]], 40)
+      fw_lathe(e, words['column'], mat['metal'], 0, 0, [[0, 20], [11, 20], [11, h - 250], [0, h - 250]], 16)
+      fw_lathe(e, words['shade'], mat['shade'], 0, 0, [[0, h - 290], [175, h - 290], [215, h], [0, h]], 48)
+    end
+
+    # Pendant: position = the point on the ceiling; it hangs `drop` below it.
+    def self.fw_pendant(e, drop, mat, words)
+      fw_lathe(e, words['rose'], mat['metal'], 0, 0, [[0, -24], [55, -24], [55, 0], [0, 0]], 24)
+      fw_lathe(e, words['cord'], mat['metal'], 0, 0, [[0, -drop + 200], [4, -drop + 200], [4, -22], [0, -22]], 8)
+      fw_lathe(e, words['shade'], mat['shade'], 0, 0,
+               [[0, -drop], [170, -drop], [185, -drop + 20], [160, -drop + 110], [90, -drop + 190], [28, -drop + 215], [0, -drop + 215]], 48)
+    end
+
+    def self.fw_toilet(e, mat, words)
+      fw_rounded_box(e, words['cistern'], mat['ceramic'], [-190, 170, 400], [190, 345, 790], 30)
+      fw_lathe(e, words['button'], mat['steel'], 0, 258, [[0, 790], [26, 790], [26, 796], [0, 796]], 20)
+      sc = Geom::Transformation.scaling(ORIGIN, 1.0, 1.32, 1.0)
+      b = fw_lathe(e, words['bowl'], mat['ceramic'], 0, 0, [[0, 0], [150, 0], [165, 60], [188, 300], [192, 395], [0, 395]], 40)
+      b.transform!(Geom::Transformation.translation(fw_pt(0, -65, 0)) * sc)
+      s = fw_lathe(e, words['lid'], mat['ceramic'], 0, 0, fw_rounded_cyl(198, 393, 422, 10))
+      s.transform!(Geom::Transformation.translation(fw_pt(0, -65, 0)) * sc)
+    end
+
+    # Wall-hung vanity with a counter-top basin, a tap and (opt mirror, default yes) a mirror on the wall at +Y.
+    def self.fw_vanity(e, w, d, h, mat, words, opt)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      y1 = d / 2.0
+      fw_board(e, words['body'], mat['wood'], [x0, y0 + 18, 320], [-x0, y1, h - 30], 4)
+      fw_fronts(e, words['drawer'], mat['front'], x0, -x0, y0, 324, h - 34, w > 1100 ? 600 : 1000)
+      fw_board(e, words['worktop'], mat['stone'], [x0 - 6, y0 - 8, h - 30], [-x0 + 6, y1, h], 4)
+      fw_lathe(e, words['basin'], mat['ceramic'], 0, -20,
+               [[0, h], [140, h], [205, h + 95], [214, h + 125], [200, h + 125], [150, h + 45], [0, h + 35]], 48)
+      fw_tube(e, words['tap'], mat['steel'], [[0, y1 - 55, h], [0, y1 - 55, h + 230], [0, y1 - 85, h + 270], [0, y1 - 160, h + 270], [0, y1 - 185, h + 240]],
+              [12, 11, 10, 10, 10], 12)
+      return if opt['mirror'] == false
+      fw_board(e, words['mirror'], mat['mirror'], [x0 + 40, y1 - 18, h + 230], [-x0 - 40, y1, h + 1050], 3)
+      fw_board(e, words['light'], mat['shade'], [x0 + 40, y1 - 40, h + 1062], [-x0 - 40, y1, h + 1085], 3)
+    end
+
+    # Shower in the corner at +X, +Y: tray, glass to the front (-Y) and to the open side (-X), a column with a head.
+    def self.fw_shower(e, w, d, h, mat, words)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      fw_board(e, words['tray'], mat['ceramic'], [x0, y0, 0], [-x0, -y0, 40], 8)
+      fw_board(e, "#{words['glass']} 1", mat['glass'], [x0 + 8, y0 + 8, 40], [-x0, y0 + 18, h], 2)
+      fw_board(e, "#{words['glass']} 2", mat['glass'], [x0 + 8, y0 + 18, 40], [x0 + 18, -y0 - d * 0.45, h], 2)
+      fw_board(e, words['handle'], mat['steel'], [-40, y0 - 22, 950], [-26, y0 + 8, 1250], 3)
+      fw_tube(e, words['column'], mat['steel'], [[-x0 - 70, -y0 - 60, 1000], [-x0 - 70, -y0 - 60, h + 60], [-x0 - 110, -y0 - 100, h + 100], [-x0 - 260, -y0 - 250, h + 100]],
+              [12, 12, 11, 11], 12)
+      fw_lathe(e, words['head'], mat['steel'], -x0 - 260, -y0 - 250, [[0, h + 70], [125, h + 70], [125, h + 82], [20, h + 95], [0, h + 95]], 40)
+    end
+
+    def self.fw_desk(e, w, d, h, mat, words)
+      x0 = -w / 2.0
+      y0 = -d / 2.0
+      fw_board(e, words['tabletop'], mat['wood'], [x0, y0, h - 30], [-x0, -y0, h], 6)
+      fw_board(e, "#{words['panel']} 1", mat['wood_dark'], [x0 + 20, y0 + 40, 0], [x0 + 45, -y0 - 20, h - 30], 3)
+      fw_board(e, words['body'], mat['wood'], [-x0 - 440, y0 + 58, 90], [-x0 - 20, -y0 - 20, h - 30], 3)
+      fw_board(e, words['plinth'], mat['wood_dark'], [-x0 - 430, y0 + 80, 0], [-x0 - 30, -y0 - 30, 92], 2)
+      zs = [94, (h - 30 + 94) / 2.0, h - 34]
+      2.times do |i|
+        fw_board(e, "#{words['drawer']} #{i + 1}", mat['front'], [-x0 - 438, y0 + 40, zs[i] + 2], [-x0 - 22, y0 + 59, zs[i + 1] - 2], 2)
+        fw_board(e, "#{words['handle']} #{i + 1}", mat['metal'], [-x0 - 290, y0 + 26, zs[i + 1] - 34], [-x0 - 170, y0 + 40, zs[i + 1] - 24], 2)
+      end
+      fw_board(e, "#{words['panel']} 2", mat['wood_dark'], [x0 + 45, -y0 - 60, h - 330], [-x0 - 440, -y0 - 40, h - 30], 3)
+    end
+
+    # Curtain w wide, h high, in soft folds, under a rail; it hangs in the plane y = 0 (put it 80 mm off the wall).
+    def self.fw_curtain(e, w, h, mat, words)
+      n = [(w / 35.0).round, 8].max
+      verts = []
+      (0..n).each do |i|
+        x = -w / 2.0 + w * i / n
+        y = 42 * Math.sin(2 * Math::PI * x / 150.0) + 9 * Math.sin(2 * Math::PI * x / 61.0)
+        verts << [x, y, 12] << [x, y * 0.85, h - 35]
+      end
+      faces = (0...n).map { |i| [2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1] }
+      fw_mesh(e, words['curtain'], mat['curtain'], verts, faces, true, mat['curtain'])
+      fw_board(e, words['rail'], mat['metal'], [-w / 2.0 - 40, -14, h - 34], [w / 2.0 + 40, 14, h - 8], 3)
+    end
+
+    # Framed picture hanging on the wall at +Y: its lower edge at z = 0 (give position z = the height of that edge).
+    def self.fw_wall_art(e, w, h, mat, words)
+      fw_board(e, words['frame'], mat['metal'], [-w / 2.0, -26, 0], [w / 2.0, 0, h], 3)
+      fw_board(e, words['canvas'], mat['canvas'], [-w / 2.0 + 22, -29, 22], [w / 2.0 - 22, -24, h - 22], 1)
+      mr = [h, w].min * 0.2
+      fw_lathe(e, "#{words['motif']} 1", mat['pillow2'], 0, 0, [[0, 0], [mr, 0], [mr, 2], [0, 2]], 40).transform!(
+        Geom::Transformation.translation(fw_pt(-w * 0.12, -29, h * 0.56)) * Geom::Transformation.rotation(ORIGIN, X_AXIS, 90.degrees)
+      )
+      fw_board(e, "#{words['motif']} 2", mat['throw'], [w * 0.02, -31.5, h * 0.2], [w * 0.3, -29.5, h * 0.5], 1)
+    end
+
+    # One piece of furniture built in `ents` (see cmd_insert_furniture for the parameters). sh = what several pieces
+    # share (language, material names and colours by role, a transformation into the coordinates of `ents`).
+    def self.fw_insert(m, ents, p, sh = {})
       type = p['type'].to_s
       raise ArgumentError, "type must be one of: #{FW_TYPES.join(', ')}" unless FW_TYPES.include?(type)
       size = p['size'].is_a?(Hash) ? p['size'] : {}
@@ -4211,61 +4547,158 @@ module KhuongDoan
         raise ArgumentError, "size.#{k} must be at least #{lo} mm" if v < lo
         v.to_f
       end
-      lang = p['language'] == 'vi' ? 'vi' : 'en'
-      words = FW_WORDS[lang].merge(p['labels'].is_a?(Hash) ? p['labels'].reject { |_, v| v.to_s.empty? } : {})
-      given = p['materials'].is_a?(Hash) ? p['materials'] : {}
+      opt = p['options'].is_a?(Hash) ? p['options'] : {}
+      lang = (p['language'] || sh['language']) == 'vi' ? 'vi' : 'en'
+      labels = (sh['labels'].is_a?(Hash) ? sh['labels'] : {}).merge(p['labels'].is_a?(Hash) ? p['labels'] : {})
+      words = Hash.new { |h, k| h[k] = k.to_s.tr('_', ' ') }.merge(FW_WORDS[lang]).merge(labels.reject { |_, v| v.to_s.empty? })
+      given = (sh['materials'].is_a?(Hash) ? sh['materials'] : {}).merge(p['materials'].is_a?(Hash) ? p['materials'] : {})
+      colors = (sh['material_colors'].is_a?(Hash) ? sh['material_colors'] : {}).merge(p['material_colors'].is_a?(Hash) ? p['material_colors'] : {})
       pos = point(p['position'] || [0, 0, 0])
       rot = p['rotation_deg'].to_f
+      decor = p['decor'] == true
+      mats = Hash.new do |h, role|
+        name = given[role].to_s.empty? ? (FW_NAMES[lang][role] || role.to_s) : given[role].to_s
+        fresh = named(m.materials, name).nil?
+        mt = get_material(name, colors[role].to_s.empty? ? (FW_COLORS[role] || '#b0b0b0') : colors[role].to_s)
+        mt.alpha = 0.35 if fresh && role == 'glass'
+        h[role] = mt
+      end
+      g = ents.add_group
+      e = g.entities
+      scale = [1.0, 1.0, 1.0]
+      leaves = 0
+      case type
+      when 'sofa_track_arm'
+        w = dim.call('width', 2200, 1000)
+        d = dim.call('depth', 950, 700)
+        seats = (size['seats'] || (w < 1500 ? 1 : (w < 1900 ? 2 : 3))).to_i
+        raise ArgumentError, 'size.seats must be 1 to 5' unless seats.between?(1, 5)
+        fw_sofa(e, w, d, seats, mats, words)
+        scale[2] = dim.call('height', 820, 600) / 820.0
+      when 'swivel_lounge_chair'
+        k = dim.call('width', 780, 500) / 780.0
+        scale = [k, k, dim.call('height', 830, 600) / 830.0]
+        fw_chair(e, mats, words)
+      when 'round_glass_coffee_table'
+        k = dim.call('diameter', 900, 400) / 900.0
+        scale = [k, k, dim.call('height', 430, 250) / 430.0]
+        fw_table(e, mats, words, decor)
+      when 'potted_tree_ficus'
+        k = dim.call('height', 2050, 800) / 2050.0
+        scale = [k, k, k]
+        leaves = fw_plant(e, mats, words, (p['seed'] || 11).to_i, words['leaf'])
+      when 'pillow'
+        w = dim.call('width', 440, 150)
+        h = dim.call('height', 420, 150)
+        t = dim.call('thickness', 150, 40)
+        v, f = fw_pillow_mesh(w, h, t)
+        fw_mesh(e, words['pillow'], mats['pillow'], v, f).transform!(Geom::Transformation.translation(fw_pt(0, 0, h / 2.0)))
+      when 'bed'
+        fw_bed(e, dim.call('width', 1600, 800), dim.call('length', 2000, 1800), dim.call('height', 1100, 600), mats, words)
+      when 'nightstand'
+        fw_nightstand(e, dim.call('width', 480, 300), dim.call('depth', 400, 300), dim.call('height', 480, 350), mats, words, decor)
+      when 'wardrobe'
+        fw_wardrobe(e, dim.call('width', 1800, 450), dim.call('depth', 600, 400), dim.call('height', 2400, 1500), mats, words)
+      when 'dining_table'
+        fw_dining_table(e, dim.call('width', 1600, 700), dim.call('depth', 850, 600), dim.call('height', 750, 600), mats, words)
+      when 'dining_chair'
+        fw_dining_chair(e, dim.call('height', 820, 700), mats, words)
+      when 'bar_stool'
+        fw_bar_stool(e, dim.call('height', 680, 450), mats, words)
+      when 'kitchen_run'
+        fw_kitchen_run(e, dim.call('width', 3000, 900), dim.call('depth', 600, 500), dim.call('height', 2250, 880), mats, words, opt)
+      when 'kitchen_island'
+        fw_kitchen_island(e, dim.call('width', 1800, 1000), dim.call('depth', 900, 700), dim.call('height', 900, 800), mats, words)
+      when 'tv_unit'
+        fw_tv_unit(e, dim.call('width', 1800, 900), dim.call('depth', 400, 300), dim.call('height', 480, 350), mats, words, opt, decor)
+      when 'rug'
+        fw_rug(e, dim.call('width', 2400, 600), dim.call('depth', 1600, 400), mats, words)
+      when 'floor_lamp'
+        fw_floor_lamp(e, dim.call('height', 1600, 1000), mats, words)
+      when 'pendant_lamp'
+        fw_pendant(e, dim.call('drop', 900, 300), mats, words)
+      when 'toilet'
+        fw_toilet(e, mats, words)
+      when 'vanity'
+        fw_vanity(e, dim.call('width', 900, 500), dim.call('depth', 500, 380), dim.call('height', 850, 700), mats, words, opt)
+      when 'shower'
+        fw_shower(e, dim.call('width', 900, 700), dim.call('depth', 900, 700), dim.call('height', 2000, 1800), mats, words)
+      when 'desk'
+        fw_desk(e, dim.call('width', 1400, 900), dim.call('depth', 600, 450), dim.call('height', 750, 650), mats, words)
+      when 'curtain'
+        fw_curtain(e, dim.call('width', 2000, 300), dim.call('height', 2600, 500), mats, words)
+      when 'wall_art'
+        fw_wall_art(e, dim.call('width', 900, 200), dim.call('height', 600, 200), mats, words)
+      end
+      place = Geom::Transformation.translation(pos) * Geom::Transformation.rotation(ORIGIN, Z_AXIS, rot.degrees) *
+              Geom::Transformation.scaling(ORIGIN, scale[0], scale[1], scale[2])
+      g.transformation = sh['into'] ? sh['into'] * place : place
+      g.name = p['name'].to_s.empty? ? words[type].to_s.sub(/\A./) { |c| c.upcase } : p['name'].to_s
+      tag = get_tag(p['tag'], p['tag_style'])
+      g.layer = tag if tag
+      r = entity_summary(g).merge('type' => type, 'parts' => e.count { |x| x.is_a?(Sketchup::Group) },
+                                  'materials' => mats.values.map { |x| utf8(x.display_name) }.uniq)
+      r['leaves'] = leaves if type == 'potted_tree_ficus'
+      r
+    end
+
+    def self.cmd_insert_furniture(p)
       with_operation('insert_furniture') do |m|
         old_layer = m.active_layer
         m.active_layer = m.layers[0] # the parts stay Untagged, whatever tag is active; only the group gets the tag
         begin
-          mats = Hash.new do |h, role|
-            name = given[role].to_s.empty? ? FW_NAMES[lang][role] : given[role].to_s
-            fresh = named(m.materials, name).nil?
-            mt = get_material(name, FW_COLORS[role])
-            mt.alpha = 0.35 if fresh && role == 'glass'
-            h[role] = mt
+          fw_insert(m, m.active_entities, p)
+        ensure
+          m.active_layer = old_layer if old_layer && old_layer.valid?
+        end
+      end
+    end
+
+    # The untagged group with this name, at the top level or inside untagged groups (levels): [group, the
+    # transformation of what holds it].
+    def self.fw_find_room(ents, name, tr, depth)
+      groups = ents.grep(Sketchup::Group).select { |x| untagged?(x.layer) }
+      hit = groups.find { |x| nfc(x.name).strip == name }
+      return [hit, tr] if hit
+      return [nil, tr] if depth >= 3
+      groups.each do |g|
+        next if g.name.to_s.strip.empty?
+        r = fw_find_room(g.entities, name, tr * g.transformation, depth + 1)
+        return r if r[0]
+      end
+      [nil, tr]
+    end
+
+    # Several pieces in one Undo step (the furniture of a room, laid out by the server): items = the parameters of
+    # insert_furniture; language, materials, material_colors and labels given here are shared by all of them. room =
+    # the name of the room group (an untagged group at the top level, as create_room makes): the pieces go into it,
+    # or into a new group of that name.
+    def self.cmd_furnish(p)
+      items = p['items']
+      raise ArgumentError, 'items must be a list of furniture' unless items.is_a?(Array) && !items.empty?
+      raise ArgumentError, 'at most 200 items' if items.size > 200
+      with_operation('furnish') do |m|
+        old_layer = m.active_layer
+        m.active_layer = m.layers[0]
+        begin
+          ents = m.active_entities
+          sh = { 'language' => p['language'], 'materials' => p['materials'], 'material_colors' => p['material_colors'], 'labels' => p['labels'] }
+          room = nil
+          name = p['room'].to_s.strip
+          unless name.empty?
+            room, outer = fw_find_room(m.entities, nfc(name), IDENTITY, 0)
+            if room.nil?
+              room = m.entities.add_group
+              room.name = name
+              outer = IDENTITY
+            end
+            room.make_unique if room.respond_to?(:make_unique) && room.definition.instances.size > 1
+            ents = room.entities
+            sh['into'] = (outer * room.transformation).inverse
           end
-          g = m.active_entities.add_group
-          e = g.entities
-          scale = [1.0, 1.0, 1.0]
-          leaves = 0
-          case type
-          when 'sofa_track_arm'
-            w = dim.call('width', 2200, 1000)
-            d = dim.call('depth', 950, 700)
-            seats = (size['seats'] || (w < 1500 ? 1 : (w < 1900 ? 2 : 3))).to_i
-            raise ArgumentError, 'size.seats must be 1 to 5' unless seats.between?(1, 5)
-            fw_sofa(e, w, d, seats, mats, words)
-            scale[2] = dim.call('height', 820, 600) / 820.0
-          when 'swivel_lounge_chair'
-            k = dim.call('width', 780, 500) / 780.0
-            scale = [k, k, dim.call('height', 830, 600) / 830.0]
-            fw_chair(e, mats, words)
-          when 'round_glass_coffee_table'
-            k = dim.call('diameter', 900, 400) / 900.0
-            scale = [k, k, dim.call('height', 430, 250) / 430.0]
-            fw_table(e, mats, words, p['decor'] == true)
-          when 'potted_tree_ficus'
-            k = dim.call('height', 2050, 800) / 2050.0
-            scale = [k, k, k]
-            leaves = fw_plant(e, mats, words, (p['seed'] || 11).to_i, words['leaf'])
-          when 'pillow'
-            w = dim.call('width', 440, 150)
-            h = dim.call('height', 420, 150)
-            t = dim.call('thickness', 150, 40)
-            v, f = fw_pillow_mesh(w, h, t)
-            fw_mesh(e, words['pillow'], mats['pillow'], v, f).transform!(Geom::Transformation.translation(fw_pt(0, 0, h / 2.0)))
-          end
-          g.transformation = Geom::Transformation.translation(pos) * Geom::Transformation.rotation(ORIGIN, Z_AXIS, rot.degrees) *
-                             Geom::Transformation.scaling(ORIGIN, scale[0], scale[1], scale[2])
-          g.name = p['name'].to_s.empty? ? (words[type] || words['pillow'].capitalize) : p['name'].to_s
-          tag = get_tag(p['tag'], p['tag_style'])
-          g.layer = tag if tag
-          r = entity_summary(g).merge('type' => type, 'parts' => e.count { |x| x.is_a?(Sketchup::Group) },
-                                      'materials' => mats.values.map { |x| utf8(x.display_name) }.uniq)
-          r['leaves'] = leaves if type == 'potted_tree_ficus'
+          built = items.map { |it| fw_insert(m, ents, it, sh) }
+          r = { 'items' => built, 'count' => built.size }
+          r['room'] = entity_summary(room) if room
           r
         ensure
           m.active_layer = old_layer if old_layer && old_layer.valid?

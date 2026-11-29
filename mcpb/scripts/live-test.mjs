@@ -579,6 +579,41 @@ puts [r, b.ruby_on?].to_json`);
   check('1.7 access token: a command without the token (or with a wrong one) is refused, ping still answers, the server reads the token and goes on',
     tok === true && !noTok.ok && noTok.code === 'BAD_TOKEN' && badTok.code === 'BAD_TOKEN' && pingNoTok.ok && pingNoTok.result.access_token === true
     && !withTok.isError, JSON.stringify([tok, noTok, badTok, pingNoTok, withTok.txt.slice(0, 200)]));
+  // ---------------------------------------------------------------- 1.8: the furniture of a home, a room furnished in one step
+  await must('create_room', { name: 'T bedroom', points: [[50000, 32000], [54000, 32000], [54000, 35600], [50000, 35600]], height: 2700,
+    floor: { tag: 'FL-41 T floor' }, walls: { tag: 'WL-41 T paint', thickness: 12 },
+    openings: [{ edge: 1, offset: 300, width: 900, height: 2100, tag: 'DR-41 T door' }, { edge: 3, offset: 1000, width: 2000, height: 1500, sill: 900, tag: 'WN-41 T window' }] });
+  const frArgs = { room: 'bedroom', name: 'T bedroom', points: [[50000, 32000], [54000, 32000], [54000, 35600], [50000, 35600]],
+    openings: [{ edge: 1, offset: 300, width: 900, height: 2100 }, { edge: 3, offset: 1000, width: 2000, height: 1500, sill: 900 }], style: 'japandi', wall_finish: 12 };
+  const dry = await must('furnish_room', frArgs);
+  const groups18 = await rubyJson("puts Sketchup.active_model.entities.grep(Sketchup::Group).count { |g| g.name == 'T bedroom' }.to_json");
+  const built18 = await must('furnish_room', { ...frArgs, dry_run: false });
+  const kinds18 = built18.items.map((i) => i.type);
+  check('1.8 furnish_room: the plan first (nothing built), then the room: bed, nightstands, wardrobe, rug, curtain in the room group of create_room',
+    dry.dry_run === true && groups18 === 1 &&['bed', 'nightstand', 'wardrobe', 'curtain'].every((k) => kinds18.includes(k))
+    && built18.built.length === built18.items.length && built18.room_group && built18.room_group.name === 'T bedroom', JSON.stringify([kinds18, built18.room_group, built18.warnings]));
+  const cd18 = await must('check_design', {});
+  check('1.8 the furnished room has no clash between its pieces or with the walls', !cd18.issues.some((i) => i.check === 'clash' && /T bedroom/.test(JSON.stringify(i))),
+    JSON.stringify(cd18.issues.filter((i) => i.check === 'clash').slice(0, 4)));
+  const t18 = await must('interior_takeoff', { by_room: true });
+  const row18 = (tag) => t18.rows.find((x) => x.tag === tag) || {};
+  check('1.8 the pieces are counted by room in the bill of quantities (1 bed, 1 wardrobe in T bedroom)', row18('FN-04 Bed').quantity === 1
+    && (row18('FN-04 Bed').by_room || {})['T bedroom'] === 1 && row18('JN-01 Wardrobe').quantity === 1, JSON.stringify([row18('FN-04 Bed'), row18('JN-01 Wardrobe')]));
+  const new18 = ['dining_table', 'dining_chair', 'bar_stool', 'kitchen_run', 'kitchen_island', 'tv_unit', 'floor_lamp', 'pendant_lamp', 'toilet', 'vanity', 'shower', 'desk', 'wall_art'];
+  const sizes18 = {};
+  for (let i = 0; i < new18.length; i++) {
+    const r18 = await must('insert_furniture', { type: new18[i], position: [56000 + i * 3000, 32000, new18[i] === 'pendant_lamp' ? 2700 : 0], tag: `FN-5${i} T ${new18[i]}`,
+      ...(new18[i] === 'kitchen_run' ? { size: { width: 3600 }, options: { fridge: 'left' } } : {}) });
+    sizes18[new18[i]] = r18.bounds_mm.size.map((x) => Math.round(x));
+  }
+  check('1.8 insert_furniture: the 13 other new pieces build at their sizes (kitchen 3600 wide and 2250 high, table 1600 x 850 x 750, pendant 900 below the ceiling)',
+    near(sizes18.kitchen_run[0], 3600, 5) && near(sizes18.kitchen_run[2], 2250, 5) && near(sizes18.dining_table[0], 1600, 5) && near(sizes18.dining_table[2], 750, 5)
+    && near(sizes18.pendant_lamp[2], 900, 5) && near(sizes18.shower[0], 900, 12) && near(sizes18.vanity[2], 1615, 10), JSON.stringify(sizes18));
+  const loose18 = await rubyJson(`n = 0
+walk = lambda { |ents| ents.each { |e| n += 1 if e.is_a?(Sketchup::Edge) && e.faces.empty?; walk.call(e.entities) if e.is_a?(Sketchup::Group) } }
+Sketchup.active_model.entities.grep(Sketchup::Group).select { |g| g.layer.name.start_with?('FN-5') || g.name == 'T bedroom' }.each { |g| walk.call(g.entities) }
+puts n.to_json`);
+  check('1.8 the new furniture leaves no loose edges', loose18 === 0, String(loose18));
   const q25 = (await must('interior_takeoff', { rules: 'vn' })).rows.find((x) => x.tag === 'WL-22 T quarter') || {};
   check('1.6.1 rules=vn: an opening of exactly 0.25 m2 is deducted (5.400 - 0.250 = 5.150)', near(q25.quantity, 5.15, 0.001) && near(q25.deducted_m2, 0.25, 0.001) && !q25.not_deducted_m2, JSON.stringify(q25));
 } catch (e) {

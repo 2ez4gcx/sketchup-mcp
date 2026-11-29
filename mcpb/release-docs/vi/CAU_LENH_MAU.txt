@@ -107,3 +107,13 @@ KHI CẦN NÂNG CAO (Claude sẽ dùng run_ruby — đọc kỹ code trước kh
 - Đổi tên tất cả component có chữ "Chair" thành "Ghe".
 - Liệt kê các mặt chưa gán vật liệu nằm trong tag "Tuong".
   -> Cả đoạn run_ruby là một bước Undo: kết quả sai thì nói "undo bước vừa rồi".
+
+BỐ TRÍ NỘI THẤT KHI KHÔNG PHẢI NHÀ THIẾT KẾ (1.8)
+  - Tôi không phải kiến trúc sư. Phòng khách của tôi 6 m x 4,5 m; cửa đi ở tường trái gần góc, tường phải là
+    vách kính. Hãy đề xuất nội thất, giải thích lựa chọn, và chờ tôi trả lời rồi mới dựng.
+  - Dựng phòng khách đó theo phong cách Japandi và cho tôi xem hình nhìn từ cửa vào.
+  - Bố trí phòng ngủ master (5 x 4,2 m, cửa ở bên trái tường dưới, đối diện là cửa sổ 2,4 m) với giường 1m8.
+    Sau đó cho tôi biết bạn đã giả định những gì.
+  - Tủ áo to quá: làm rộng 1,8 m và chuyển sang tường cạnh cửa.
+  - Bố trí phòng tắm 2,4 x 1,8 m, rồi liệt kê các lối đi hẹp hơn 600 mm.
+  - Lập danh sách đồ nội thất cả căn hộ theo từng phòng, kèm số lượng.

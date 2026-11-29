@@ -13,6 +13,7 @@
  *  - stdout is reserved for the MCP protocol -> log to stderr.
  */
 import { randomUUID } from 'node:crypto';
+import { planRoom, ROOM_TYPES, STYLES } from './furnish.mjs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -342,6 +343,11 @@ const server = new McpServer(
         'group/component each. Rooms: a named group without a tag (make_group), nested for levels.',
       '10. interior_takeoff gives the bill of quantities (by_room splits it by room); check_model and check_design find model ' +
         'and design problems; report their warnings.',
+      '11. When the user is not a designer: ask for the brief in plain words (which rooms, their sizes, where the door and the ' +
+        'windows are, who lives there, the style they like), propose each room with furnish_room dry_run=true and explain the ' +
+        'plan and its assumptions in their words; build with create_room, then furnish_room, then show screenshots and let ' +
+        'them change things before going on. Never leave a room with only a bed or only a sofa: a finished room has storage, ' +
+        'lighting, curtains and something on the walls.',
     ].join('\n'),
   },
 );
@@ -1386,8 +1392,20 @@ server.registerTool('check_design', {
 });
 
 // ---------------------------------------------------------------- detailed furniture
-const FURNITURE_TYPES = ['sofa_track_arm', 'swivel_lounge_chair', 'round_glass_coffee_table', 'potted_tree_ficus', 'pillow'];
-const FURNITURE_ROLES = ['fabric', 'metal', 'glass', 'pot', 'soil', 'bark', 'leaf', 'pillow', 'pillow2', 'paper', 'paper2'];
+const FURNITURE_TYPES = ['sofa_track_arm', 'swivel_lounge_chair', 'round_glass_coffee_table', 'potted_tree_ficus', 'pillow',
+  'bed', 'nightstand', 'wardrobe', 'dining_table', 'dining_chair', 'bar_stool', 'kitchen_run', 'kitchen_island', 'tv_unit', 'rug',
+  'floor_lamp', 'pendant_lamp', 'toilet', 'vanity', 'shower', 'desk', 'curtain', 'wall_art'];
+const FURNITURE_ROLES = ['fabric', 'metal', 'glass', 'pot', 'soil', 'bark', 'leaf', 'pillow', 'pillow2', 'paper', 'paper2',
+  'wood', 'wood_dark', 'front', 'stone', 'linen', 'duvet', 'throw', 'ceramic', 'mirror', 'steel', 'screen', 'rug', 'shade', 'curtain', 'canvas'];
+const FurnitureSize = z.strictObject({
+  width: opt(z.number().positive()), depth: opt(z.number().positive()), height: opt(z.number().positive()),
+  length: opt(z.number().positive()), drop: opt(z.number().positive()),
+  diameter: opt(z.number().positive()), thickness: opt(z.number().positive()), seats: opt(z.number().int().min(1).max(5)),
+});
+const FurnitureOptions = z.strictObject({
+  fridge: opt(z.enum(['left', 'right', 'none'])), sink: opt(z.boolean()), hob: opt(z.boolean()), wall_cabinets: opt(z.boolean()),
+  tv: opt(z.boolean()), mirror: opt(z.boolean()),
+});
 
 server.registerTool('insert_furniture', {
   description:
@@ -1398,23 +1416,33 @@ server.registerTool('insert_furniture', {
     'swivel_lounge_chair (round swivel chair with a shell back; width 780, height 830), round_glass_coffee_table (glass top on ' +
     'a column and cross base; diameter 900, height 430; decor=true adds three magazines), potted_tree_ficus (ficus in a tall ' +
     'pot, about 360 leaf instances of one leaf component; height 2050; seed varies the leaves), pillow (width 440, height ' +
-    '420, thickness 150). position = the point on the floor under its centre; the front faces -Y before rotation_deg ' +
-    '(counter-clockwise about Z). Materials by role (fabric, metal, glass, pot, soil, bark, leaf, pillow, pillow2, paper, ' +
-    'paper2): a name given is used as it is when it exists, else created; roles not given get a default material. Give it ' +
-    'its tag, e.g. "FN-01 Sofa" or "DE-01 Ficus".' + RETURNS,
+    '420, thickness 150). The furniture of a home, built from eased boards and soft shapes: bed (the mattress width 1600 x ' +
+    'length 2000, headboard height 1100; platform, duvet, pillows, a throw), nightstand (480 x 400 x 480; decor=true adds a ' +
+    'table lamp), wardrobe (1800 x 600 x 2400, doors about 500 wide with handles), dining_table (1600 x 850 x 750), ' +
+    'dining_chair (height 820), bar_stool (height 680), kitchen_run (width 3000, depth 600, height 2250 = the top of the wall ' +
+    'units: base units, worktop, sink and tap, hob, splashback, wall units, hood; options fridge left/right, sink, hob, ' +
+    'wall_cabinets), kitchen_island (1800 x 900 x 900, stools go on its front), tv_unit (1800 x 400 x 480 hung console, wall ' +
+    'panel and screen; options tv=false, decor=true adds a vase and books), rug (2400 x 1600), floor_lamp (height 1600), ' +
+    'pendant_lamp (position = the point on the ceiling, drop 900 below it), toilet, vanity (900 x 500 x 850 with a basin, a tap ' +
+    'and a mirror; options mirror=false), shower (900 x 900 x 2000, its walls at +X and +Y), desk (1400 x 600 x 750, drawers on ' +
+    'the right), curtain (width 2000, height 2600, hangs in its own plane: put it about 80 mm off the wall), wall_art (900 x ' +
+    '600; position z = the height of its lower edge, its back on the wall). position = the point on the floor under its ' +
+    'centre; the front faces -Y before rotation_deg (counter-clockwise about Z), so the back (+Y) goes against a wall. ' +
+    'Materials by role (fabric, metal, glass, wood, wood_dark, front = cabinet fronts, stone = worktops, linen, duvet, throw, ' +
+    'ceramic, mirror, steel, screen, rug, shade, curtain, canvas, pillow, pillow2, pot, soil, bark, leaf, paper, paper2): a ' +
+    'name given is used as it is when it exists, else created; roles not given get a default material. Give it its tag, e.g. ' +
+    '"FN-01 Sofa", "JN-02 Kitchen units", "SN-01 Toilet". To furnish a whole room in one step use furnish_room.' + RETURNS,
   inputSchema: {
     type: z.enum(FURNITURE_TYPES),
     position: opt(Point).describe('[x,y,z] mm, the floor point under its centre; default the origin'),
     rotation_deg: z.number().default(0),
-    size: opt(jsonish(z.strictObject({
-      width: opt(z.number().positive()), depth: opt(z.number().positive()), height: opt(z.number().positive()),
-      diameter: opt(z.number().positive()), thickness: opt(z.number().positive()), seats: opt(z.number().int().min(1).max(5)),
-    }))).describe('Only the sizes of its type are used (see above)'),
+    size: opt(jsonish(FurnitureSize)).describe('Only the sizes of its type are used (see above)'),
+    options: opt(jsonish(FurnitureOptions)).describe('kitchen_run, tv_unit, vanity: see above'),
     materials: opt(jsonish(z.strictObject(Object.fromEntries(FURNITURE_ROLES.map((k) => [k, opt(Str)])))))
       .describe('Material names by role, e.g. {"fabric": "FN-01 Fabric warm grey", "metal": "Brushed steel"}'),
     tag: opt(Str).describe(TAG_DESC),
     name: opt(Str),
-    decor: z.boolean().default(false).describe('round_glass_coffee_table: three magazines on the top'),
+    decor: z.boolean().default(false).describe('round_glass_coffee_table: three magazines on the top; nightstand: a table lamp; tv_unit: a vase and books'),
     seed: z.number().int().default(11).describe('potted_tree_ficus: another seed gives other leaves'),
     language: opt(z.enum(['en', 'vi'])).describe('Part and default material names; default: Vietnamese when the names look Vietnamese'),
   },
@@ -1422,7 +1450,65 @@ server.registerTool('insert_furniture', {
 }, async (a) => {
   const language = a.language || (looksVietnamese([a.name, a.tag, ...Object.values(a.materials || {})]) ? 'vi' : 'en');
   const style = a.tag ? tagStyle(a.tag, language) : undefined;
-  return text(await call('insert_furniture', { ...a, language, ...(style ? { tag_style: style } : {}) }));
+  const options = a.options ? { ...a.options, ...(a.options.fridge === 'none' ? { fridge: undefined } : {}) } : undefined;
+  return text(await call('insert_furniture', { ...a, options, language, ...(style ? { tag_style: style } : {}) }));
+});
+
+server.registerTool('furnish_room', {
+  description:
+    'Furnish a rectangular room in one step, for people who are not designers: give the kind of room, its 4 corners and its ' +
+    'door and windows, and the furniture is chosen, sized and placed by layout rules (the bed head on a wall without a door ' +
+    'when one takes it, nothing tall in front of a window, ' +
+    'the sofa facing the TV wall, 1000 mm kept free in front of each door, passages in front of wardrobes and kitchen units, ' +
+    'curtains at the windows...). Rooms: living (TV unit, sofa, rug, coffee table, lounge chair, floor lamp, plant, wall art), ' +
+    'dining (table, 4/6/8 chairs, pendant lamps), kitchen (units with sink, hob, wall units and fridge; an island with stools ' +
+    'and pendants when there is room), bedroom and master_bedroom (bed, nightstands with lamps, wardrobe, rug, wall art), ' +
+    'bathroom (shower, toilet, vanity with mirror), study (desk, chair, cupboard). Styles give the colours of wood, fronts, ' +
+    'stone, fabrics and metal: ' + Object.keys(STYLES).join(', ') + '. ALWAYS call it first with dry_run=true and show the ' +
+    'user the plan: the pieces, the assumptions and what could not be placed; build it (dry_run=false) when they agree. Use ' +
+    'the same points, level and openings as create_room (build the room with create_room first: the furniture goes into the ' +
+    'room group of the same name). Every piece gets a standard tag (FN furniture, JN joinery, SN sanitary ware, LT lighting, ' +
+    'CU curtains, DE decor), so interior_takeoff counts it by room; tags = {type: tag} keeps the tags of the model. One Undo ' +
+    'step. After building, take a screenshot and run check_design.',
+  inputSchema: {
+    room: z.enum(ROOM_TYPES),
+    points: jsonish(z.array(Point).length(4)).describe('The 4 corners in order, [[x,y],...] mm, as for create_room (a rectangle)'),
+    name: opt(Str).describe('Room name, as given to create_room, e.g. "Master bedroom"; default: the kind of room'),
+    openings: opt(jsonish(z.array(z.object({
+      edge: z.number().int().min(1).max(4), offset: z.number().min(0).default(0), width: z.number().positive(),
+      height: opt(z.number().positive()), sill: opt(z.number().min(0)), type: opt(z.enum(['door', 'window', 'glass', 'opening'])),
+      tag: opt(Str),
+    }).passthrough()))).describe('The door and windows, as for create_room: {edge 1-4, offset from the start of that edge, width, sill, type or a DR/WN/GL tag}'),
+    level: z.number().default(0).describe('Finished floor level (mm)'),
+    wall_finish: z.number().min(0).default(10).describe('Thickness of the wall finish inside the outline (walls.thickness of create_room): the furniture stands against its face'),
+    height: opt(z.number().positive()).describe('Clear height to the ceiling (mm); default 2700'),
+    style: opt(z.enum(Object.keys(STYLES))).describe('Default modern_warm'),
+    seats: opt(z.union([z.literal(4), z.literal(6), z.literal(8)])).describe('dining: 4, 6 or 8; default from the size of the room, fewer when the table would not fit'),
+    bed_width: opt(z.number().min(800).max(2200)).describe('bedroom: 1200, 1400, 1600 or 1800; default from the room'),
+    tags: opt(jsonish(z.record(Str, Str))).describe('Tag by furniture type, e.g. {"bed": "FN-12 Bed oak 1600", "wardrobe": "JN-03 Wardrobe"}'),
+    language: opt(z.enum(['en', 'vi'])).describe('Names of tags, parts and materials; default: Vietnamese when the room name looks Vietnamese'),
+    dry_run: z.boolean().default(true).describe('true = only return the plan (nothing is built); false = build it'),
+  },
+  annotations: EDIT,
+}, async (a) => {
+  const language = a.language || (looksVietnamese([a.name, ...Object.values(a.tags || {})]) ? 'vi' : 'en');
+  let plan;
+  try {
+    plan = planRoom({ ...a, language });
+  } catch (e) {
+    throw new Error(e.message);
+  }
+  const { footprints, materials, material_colors: colors, ...shown } = plan;
+  if (a.dry_run) {
+    return text({ dry_run: true, ...shown, materials,
+      next: plan.items.length ? 'Show this plan to the user; when they agree call furnish_room again with dry_run=false.' : 'Nothing could be placed.' });
+  }
+  if (!plan.items.length) throw new Error(`Nothing could be placed: ${plan.warnings.join(' ')}`);
+  const items = plan.items.map((it) => ({ ...it, tag_style: tagStyle(it.tag, language) }));
+  const built = await call('furnish', { items, language, materials, material_colors: colors, room: plan.room_name });
+  return text({ ...shown, built: (built.items || []).map((b) => ({ id: b.id, name: b.name, tag: b.tag, bounds_mm: b.bounds_mm })),
+    room_group: built.room && { id: built.room.id, name: built.room.name },
+    next: 'Take a screenshot (view "top", then "iso") to check the layout, and run check_design.' });
 });
 
 // ---------------------------------------------------------------- export for rendering

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkVersions } from './versions.mjs';
+import { planRoom, reach, ROOM_TYPES, STYLES } from '../src/furnish.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = process.argv[2] || path.join(ROOT, 'dist', 'bundle', 'server', 'index.mjs');
@@ -586,7 +587,7 @@ check('insert_furniture: type, size, materials forwarded; Vietnamese names -> vi
   && fu.params.size.height === 1800 && fu.params.materials.leaf === 'Lá xanh đậm' && fu.params.language === 'vi'
   && fu.params.tag_style && fu.params.tag_style.folder_code === 'DE' && fu.params.rotation_deg === 0 && fu.params.decor === false,
 JSON.stringify(fu && fu.params));
-r = await S.tool('insert_furniture', { type: 'sofa_track_arm', size: { length: 2000 } });
+r = await S.tool('insert_furniture', { type: 'sofa_track_arm', size: { radius: 2000 } });
 check('insert_furniture: unknown size key -> validation error', r.isError, r.txt);
 r = await S.tool('insert_furniture', { type: 'armchair' });
 check('insert_furniture: unknown type -> validation error', r.isError, r.txt);
@@ -771,6 +772,256 @@ r = await S.tool('interior_takeoff', {});
 const w17 = JSON.parse(r.txt).warnings || [];
 check('1.7 takeoff: rooms with the same name and lists cut short are reported', w17.some((w) => w.startsWith('2 room groups are named "Hall"'))
   && w17.some((w) => /first 5000 wall pieces/.test(w)) && w17.some((w) => /first 300 pieces/.test(w)), JSON.stringify(w17));
+// 28 (1.8.0): furnish_room - the layout rules (pure functions) and the tool
+{
+  const rect = (L, W) => [[0, 0], [L, 0], [L, W], [0, W]];
+  const types = (p) => p.items.map((i) => i.type);
+  const has = (p, list) => list.every((t) => types(p).includes(t));
+  const door = { edge: 1, offset: 300, width: 900, height: 2100 };
+  const win = { edge: 3, offset: 1000, width: 2000, height: 1500, sill: 900 };
+  let p = planRoom({ room: 'master_bedroom', points: rect(5000, 4200), openings: [door, win] });
+  check('1.8 master bedroom 5.0 x 4.2: bed 1800, two nightstands with lamps, wardrobe, rug, wall art, curtain at the window',
+    has(p, ['bed', 'wardrobe', 'rug', 'wall_art', 'curtain']) && types(p).filter((t) => t === 'nightstand').length === 2
+    && p.items.find((i) => i.type === 'bed').size.width === 1800 && p.items.filter((i) => i.type === 'nightstand').every((i) => i.decor)
+    && p.not_placed.length === 0, JSON.stringify([types(p), p.warnings]));
+  const bed = p.items.find((i) => i.type === 'bed');
+  check('1.8 bedroom: the bed head is on a wall without the door or the window, clear of the door', bed.rotation_deg === 270 && bed.position[0] > 3000,
+    JSON.stringify(bed));
+  check('1.8 names and tags follow the standard: "FN-04 <room> - <piece>", tag "FN-04 Bed"; materials named after the style',
+    bed.tag === 'FN-04 Bed' && bed.name === 'FN-04 Master bedroom - Bed' && p.materials.wood === 'Wood - modern warm' && /^#/.test(p.material_colors.wood),
+    JSON.stringify([bed.tag, bed.name, p.materials.wood]));
+  p = planRoom({ room: 'living', points: rect(6000, 4500), openings: [{ edge: 4, offset: 300, width: 900, height: 2100 }, { edge: 2, offset: 500, width: 3000, height: 2400, type: 'glass' }] });
+  const tv = p.items.find((i) => i.type === 'tv_unit');
+  const sofa = p.items.find((i) => i.type === 'sofa_track_arm');
+  check('1.8 living room 6.0 x 4.5: TV unit, sofa facing it on the opposite wall, rug, coffee table, lounge chair, lamp, plant, art, curtain',
+    has(p, ['tv_unit', 'sofa_track_arm', 'rug', 'round_glass_coffee_table', 'swivel_lounge_chair', 'floor_lamp', 'potted_tree_ficus', 'wall_art', 'curtain'])
+    && Math.abs(tv.position[0] - sofa.position[0]) < 1 && Math.abs(((tv.rotation_deg - sofa.rotation_deg) % 360 + 360) % 360 - 180) < 0.1,
+    JSON.stringify([types(p), tv, sofa]));
+  p = planRoom({ room: 'dining', points: rect(4000, 3600), openings: [door] });
+  check('1.8 dining room 14.4 m2: a table for 6 in the middle, 6 chairs turned to it, 2 pendants hung from the ceiling',
+    types(p).filter((t) => t === 'dining_chair').length === 6 && types(p).filter((t) => t === 'pendant_lamp').length === 2
+    && p.items.find((i) => i.type === 'dining_table').size.width === 1800 && p.items.find((i) => i.type === 'pendant_lamp').position[2] === 2700
+    && p.assumptions.some((a) => /6 seats/.test(a)), JSON.stringify([types(p), p.assumptions]));
+  p = planRoom({ room: 'kitchen', points: rect(4500, 4200), openings: [{ edge: 3, offset: 300, width: 900, height: 2100 }] });
+  const run = p.items.find((i) => i.type === 'kitchen_run');
+  check('1.8 kitchen 4.5 x 4.2: units wall to wall (4480) with a fridge at a corner, an island with 3 stools and 2 pendants',
+    run && run.size.width === 4480 && ['left', 'right'].includes(run.options.fridge) && has(p, ['kitchen_island'])
+    && types(p).filter((t) => t === 'bar_stool').length === 3 && types(p).filter((t) => t === 'pendant_lamp').length === 2, JSON.stringify(p.items));
+  p = planRoom({ room: 'bathroom', points: rect(2400, 1800), openings: [{ edge: 1, offset: 200, width: 800, height: 2100 }] });
+  check('1.8 bathroom 2.4 x 1.8: shower in the corner away from the door, toilet, vanity; a note about the drain points',
+    has(p, ['shower', 'toilet', 'vanity']) && p.items.find((i) => i.type === 'shower').position[1] > 900
+    && p.assumptions.some((a) => /drain/.test(a)), JSON.stringify(p.items));
+  p = planRoom({ room: 'bedroom', points: rect(3200, 3000), openings: [{ edge: 1, offset: 100, width: 900, height: 2100 }] });
+  check('1.8 small bedroom 3.2 x 3.0: the bed moves towards a corner so that a wardrobe fits, and says so',
+    has(p, ['bed', 'wardrobe']) && p.assumptions.some((a) => /towards a corner/.test(a)), JSON.stringify([p.items.map((i) => [i.type, i.size.width]), p.assumptions, p.warnings]));
+  p = planRoom({ room: 'bedroom', points: rect(2200, 2400), openings: [door] });
+  check('1.8 a room too small for the bed: nothing is forced in, the plan says what was not placed', !types(p).includes('bed') && /Not placed: bed/.test(p.warnings.join(' ')),
+    JSON.stringify([types(p), p.warnings]));
+  p = planRoom({ room: 'living', points: rect(5000, 4000) });
+  check('1.8 no openings given: the plan warns that it does not know where the door is', /does not know where the door/.test(p.warnings.join(' ')), p.warnings.join(' '));
+  let threw = '';
+  try { planRoom({ room: 'living', points: [[0, 0], [5000, 0], [5500, 4000], [0, 4000]] }); } catch (e) { threw = e.message; }
+  check('1.8 a room that is not a rectangle is refused with a way out', /rectangle/.test(threw) && /each rectangular part/.test(threw), threw);
+
+  // every room kind over many sizes and door positions: every piece inside the room, nothing in front of a door,
+  // no two pieces through each other
+  const hit = (a, b) => a[0] < b[2] - 1 && b[0] < a[2] - 1 && a[1] < b[3] - 1 && b[1] < a[3] - 1;
+  let bad = '';
+  let plans = 0;
+  for (const room of ROOM_TYPES) {
+    for (let L = 1800; L <= 7400 && !bad; L += 700) {
+      for (let W = 1800; W <= 6000 && !bad; W += 700) {
+        for (const edge of [1, 2, 3, 4]) {
+          const wallLen = edge % 2 ? L : W;
+          for (const offset of [100, Math.max(100, wallLen / 2 - 450), Math.max(100, wallLen - 1000)]) {
+            const openings = [{ edge, offset, width: 900, height: 2100 }, { edge: (edge % 4) + 1, offset: 400, width: Math.min(1600, (edge % 2 ? W : L) - 800), height: 1400, sill: 900 }];
+            const pl = planRoom({ room, points: rect(L, W), openings });
+            plans += 1;
+            const zone = edge === 1 ? [offset - 50, 0, offset + 950, 1000] : edge === 2 ? [L - 1000, offset - 50, L, offset + 950]
+              : edge === 3 ? [L - offset - 950, W - 1000, L - offset + 50, W] : [0, W - offset - 950, 1000, W - offset + 50];
+            const f = pl.footprints;
+            const out = f.find((x) => x.box[0] < -1 || x.box[1] < -1 || x.box[2] > L + 1 || x.box[3] > W + 1);
+            const inDoor = f.find((x) => x.type !== 'curtain' && hit(x.box, zone)); // a curtain may hang beside a door
+            let clash = null;
+            for (let i = 0; i < f.length && !clash; i++) for (let j = i + 1; j < f.length; j++) if (hit(f[i].box, f[j].box)) { clash = [f[i], f[j]]; break; }
+            if (out || inDoor || clash) { bad = JSON.stringify({ room, L, W, edge, offset, out, inDoor, clash }); break; }
+          }
+          if (bad) break;
+        }
+      }
+    }
+  }
+  check(`1.8 layout rules hold for ${plans} rooms (7 kinds, 1.8-7.4 m, the door on every wall): inside the room, clear of the door, no piece through another`, !bad, bad);
+  // the same room turned and drawn clockwise gives the same furniture
+  const a0 = planRoom({ room: 'master_bedroom', points: rect(5000, 4200), openings: [door, win] });
+  const turned = planRoom({ room: 'master_bedroom', points: [[1000, 500], [1000, 5500], [-3200, 5500], [-3200, 500]], openings: [door, win] });
+  const cw = planRoom({ room: 'bathroom', points: [[0, 0], [0, 1800], [2400, 1800], [2400, 0]], openings: [{ edge: 4, offset: 200, width: 800, height: 2100 }] });
+  check('1.8 a room turned by 90 degrees gets the same pieces, turned with it', types(turned).join() === types(a0).join()
+    && Math.abs(((turned.items[0].rotation_deg - a0.items[0].rotation_deg) % 360 + 360) % 360 - 90) < 0.1, JSON.stringify([turned.items[0], a0.items[0]]));
+  check('1.8 points given clockwise: the shower stands in the far corner, turned so that its two walls are the walls of the room', (() => {
+    const sh = cw.items.find((i) => i.type === 'shower');
+    return sh && sh.position[0] === 460 && sh.position[1] === 1340 && sh.rotation_deg === 90; // derived by hand: its walls (+X, +Y of the piece) are the left and the top wall
+  })(), JSON.stringify(cw.items));
+  check('1.8 every style has the same roles', Object.values(STYLES).every((st) => Object.keys(st).join() === Object.keys(STYLES.modern_warm).join()));
+}
+// 29 (1.8.0): the layout checked from what is built - position, rotation and the real extents of each piece - in
+// rooms that are turned, drawn clockwise and off the origin, with the window in many places; and the cases of the review
+{
+  const rect = (L, W) => [[0, 0], [L, 0], [L, W], [0, W]];
+  const place = (L, W, ox, oy, deg, cw) => {
+    const c = Math.cos(deg * Math.PI / 180);
+    const sn = Math.sin(deg * Math.PI / 180);
+    const p = rect(L, W).map(([x, y]) => [ox + x * c - y * sn, oy + x * sn + y * c]);
+    return cw ? [p[0], p[3], p[2], p[1]] : p;
+  };
+  // the box of an item in the frame of its room (u along edge 1, v across), from its position and rotation alone
+  const boxOf = (it, pts) => {
+    const e1 = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]];
+    const e4 = [pts[3][0] - pts[0][0], pts[3][1] - pts[0][1]];
+    const L = Math.hypot(...e1);
+    const W = Math.hypot(...e4);
+    const u = [e1[0] / L, e1[1] / L];
+    const v = [e4[0] / W, e4[1] / W];
+    const t = it.rotation_deg * Math.PI / 180;
+    const x = [Math.cos(t), Math.sin(t)]; // the right-hand side of the piece
+    const back = [-Math.sin(t), Math.cos(t)]; // its back (+Y)
+    const rr = reach(it.type, it.size);
+    const us = [];
+    const vs = [];
+    for (const a of [-rr.hw, rr.hw]) {
+      for (const b of [-rr.front, rr.back]) {
+        const p = [it.position[0] + x[0] * a + back[0] * b - pts[0][0], it.position[1] + x[1] * a + back[1] * b - pts[0][1]];
+        us.push(p[0] * u[0] + p[1] * u[1]);
+        vs.push(p[0] * v[0] + p[1] * v[1]);
+      }
+    }
+    return { b: [Math.min(...us), Math.min(...vs), Math.max(...us), Math.max(...vs)], L, W };
+  };
+  const zoneOf = (o, L, W, depth, pad) => {
+    const len = o.edge % 2 ? L : W;
+    const a = o.offset - pad;
+    const b = o.offset + o.width + pad;
+    return o.edge === 1 ? [a, 0, b, depth] : o.edge === 2 ? [L - depth, a, L, b] : o.edge === 3 ? [len - b, W - depth, len - a, W] : [0, len - b, depth, len - a];
+  };
+  const hit = (a, b) => a[0] < b[2] - 2 && b[0] < a[2] - 2 && a[1] < b[3] - 2 && b[1] < a[3] - 2;
+  const HIGH = ['wardrobe', 'kitchen_run', 'tv_unit', 'vanity', 'shower'];
+  const FLOOR = (t) => !['curtain', 'rug', 'wall_art', 'pendant_lamp'].includes(t);
+  let bad = '';
+  let n = 0;
+  const frames = [[0, 0, 0, false], [12000, -7000, 30, false], [-3000, 5000, 0, true], [800, 900, -65, true]];
+  for (const room of ROOM_TYPES) {
+    for (const [L0, W0] of [[2400, 1800], [3200, 3000], [4000, 3600], [5000, 4200], [6000, 4500], [7500, 5200], [2400, 5600], [3600, 2600]]) {
+      for (const [fi, [ox, oy, deg, cw]] of frames.entries()) {
+        // drawn clockwise, edge 1 is the other side of the room: L and W as the planner sees them
+        const [L, W] = cw ? [W0, L0] : [L0, W0];
+        for (const de of [1, 2, 3, 4]) {
+          for (const we of [1, 2, 3, 4]) {
+            for (const frac of [0, 0.5, 1]) {
+              const dl = de % 2 ? L : W;
+              const wl = we % 2 ? L : W;
+              const ww = Math.min(1800, wl - 600);
+              const door = { edge: de, offset: Math.min(300, dl - 900), width: 900, height: 2100 };
+              const win = { edge: we, offset: Math.round((wl - ww) * frac), width: ww, height: 1400, sill: 900 };
+              if (we === de && win.offset < door.offset + 1000 && door.offset < win.offset + ww + 100) continue;
+              const pts = place(L0, W0, ox, oy, deg, cw);
+              let pl;
+              try { pl = planRoom({ room, points: pts, openings: [door, win], level: fi === 1 ? 3300 : 0 }); } catch (e) { bad = `threw ${e.message}`; break; }
+              n += 1;
+              const boxes = pl.items.map((it) => ({ it, ...boxOf(it, pts) }));
+              const dz = zoneOf(door, L, W, 1000, 40);
+              const wz = zoneOf(win, L, W, 590, 0);
+              const tol = (it) => (it.type === 'swivel_lounge_chair' ? 170 : 2);
+              const out = boxes.find((x) => x.b[0] < -tol(x.it) || x.b[1] < -tol(x.it) || x.b[2] > L + tol(x.it) || x.b[3] > W + tol(x.it));
+              const inDoor = boxes.find((x) => FLOOR(x.it.type) && x.it.type !== 'swivel_lounge_chair' && hit(x.b, dz));
+              const overWin = boxes.find((x) => HIGH.includes(x.it.type) && hit(x.b, wz));
+              const base = fi === 1 ? 3300 : 0;
+              const floats = pl.items.find((it) => (it.type === 'pendant_lamp' ? it.position[2] !== base + 2700 : it.type === 'wall_art' ? !(it.position[2] > base + 1000 && it.position[2] < base + 2000) : it.position[2] !== base));
+              const silent = pl.items.filter((it) => it.type === 'curtain').length === 0 && !pl.not_placed.some((x) => /curtain/.test(x))
+                && !pl.assumptions.some((x) => /No curtain/.test(x));
+              if (out || inDoor || overWin || floats || silent) {
+                bad = JSON.stringify({ room, L, W, frame: fi, door, win, out: out && [out.it.type, out.b.map(Math.round)], inDoor: inDoor && [inDoor.it.type, inDoor.b.map(Math.round)],
+                  overWin: overWin && [overWin.it.type, overWin.b.map(Math.round)], floats: floats && floats.type, silent });
+              }
+              if (bad) break;
+            }
+            if (bad) break;
+          }
+          if (bad) break;
+        }
+        if (bad) break;
+      }
+      if (bad) break;
+    }
+    if (bad) break;
+  }
+  check(`1.8 ${n} rooms turned, mirrored and moved, the window anywhere: every piece (from its position, rotation and real size) is inside the outline, clear of the door, nothing tall in front of the window, a curtain or a note for every window`, !bad, bad);
+
+  const types = (p) => p.items.map((i) => i.type);
+  const door = { edge: 1, offset: 300, width: 900, height: 2100 };
+  let p = planRoom({ room: 'bedroom', points: rect(4000, 3600), openings: [door, { edge: 3, offset: 2100, width: 1600, height: 1400, sill: 900 }] });
+  const wd = p.items.find((i) => i.type === 'wardrobe');
+  check('1.8 review: the wardrobe does not stand across the window of the next wall, and the window gets its curtain',
+    wd && types(p).includes('curtain') && !hit(boxOf(wd, rect(4000, 3600)).b, [300, 3010, 1900, 3600]), JSON.stringify([wd, types(p), p.warnings]));
+  p = planRoom({ room: 'living', points: rect(6000, 4500), openings: [{ edge: 4, offset: 300, width: 900, height: 2100 }, { edge: 2, offset: 0, width: 4500, height: 2400, type: 'glass' }, { edge: 3, offset: 0, width: 6000, height: 2400, type: 'glass' }] });
+  check('1.8 review: two glass walls meeting in a corner get two curtains', types(p).filter((t) => t === 'curtain').length === 2, JSON.stringify(types(p)));
+  p = planRoom({ room: 'living', points: rect(6000, 4500), openings: [{ edge: 4, offset: 300, width: 900, height: 2100, tag: 'DR-01 Door' }, { edge: 2, offset: 500, width: 3000, height: 2400, tag: 'GL-01 Glass wall' }] });
+  check('1.8 review: an opening with a GL tag and no type is glass, as in create_room (a curtain, no door zone)', types(p).includes('curtain') && !/No door/.test(p.warnings.join(' ')), JSON.stringify([types(p), p.warnings]));
+  p = planRoom({ room: 'dining', points: rect(3200, 3200), openings: [{ edge: 1, offset: 1150, width: 900, height: 2100 }] });
+  check('1.8 review: a dining room where the table for 6 would block the door gets the table for 4, and says why',
+    types(p).filter((t) => t === 'dining_chair').length === 4 && p.assumptions.some((a) => /4 seats.*larger table/.test(a)), JSON.stringify([types(p), p.assumptions, p.warnings]));
+  p = planRoom({ room: 'master_bedroom', points: rect(2800, 2900), openings: [{ edge: 1, offset: 950, width: 900, height: 2100 }] });
+  check('1.8 review: when bed and wardrobe do not both fit, the bed is kept (a narrower one) and the wardrobe reported',
+    types(p).includes('bed') && /wardrobe/.test(p.warnings.join(' ')), JSON.stringify([p.items.map((i) => [i.type, i.size.width]), p.warnings]));
+  p = planRoom({ room: 'bedroom', points: rect(2400, 3900), openings: [{ edge: 1, offset: 100, width: 900, height: 2100 }, { edge: 3, offset: 600, width: 1200, height: 1400, sill: 900 }] });
+  const b7 = p.items.find((i) => i.type === 'bed');
+  check('1.8 review: the note about the bed wall says the truth (door wall or not)', !b7 || p.assumptions.some((a) => (b7.position[1] < 1500 ? /the wall with the door/ : /a wall with no door/).test(a)),
+    JSON.stringify([b7, p.assumptions]));
+  p = planRoom({ room: 'bedroom', name: 'Phòng ngủ', points: rect(4000, 3600), openings: [door], tags: { bed: 'Giường', wardrobe: 'JN 3 Tủ áo gỗ' } });
+  check('1.8 review: a tag without a code keeps its whole name; a code with a number is recognised',
+    p.items.find((i) => i.type === 'bed').name === 'Phòng ngủ - Giường' && p.items.find((i) => i.type === 'wardrobe').name === 'JN 3 Phòng ngủ - Tủ áo gỗ',
+    JSON.stringify(p.items.map((i) => i.name)));
+  const throws = (input) => { try { planRoom(input); return ''; } catch (e) { return e.message; } };
+  check('1.8 review: an opening that does not fit its edge, seats=5 and bed_width=600 are refused in the plan, not later in SketchUp',
+    /does not fit that edge/.test(throws({ room: 'bedroom', points: rect(4000, 3600), openings: [{ edge: 3, offset: 5000, width: 900, sill: 900 }] }))
+    && /seats must be/.test(throws({ room: 'dining', points: rect(4000, 3600), seats: 5 }))
+    && /bed_width must be/.test(throws({ room: 'bedroom', points: rect(4000, 3600), bed_width: 600 })), '');
+  p = planRoom({ room: 'kitchen', points: rect(3600, 3000), openings: [{ edge: 1, offset: 2500, width: 900, height: 2100 }, { edge: 3, offset: 300, width: 1200, height: 1200, sill: 1000 }] });
+  const kr = p.items.find((i) => i.type === 'kitchen_run');
+  check('1.8 review: kitchen units keep off the window of the next wall', !kr || !hit(boxOf(kr, rect(3600, 3000)).b, [2100, 2410, 3300, 3000]), JSON.stringify([kr, p.warnings]));
+  // the fridge is at the end of the run that is in the corner, whichever way the room is drawn
+  const fr = (pts, openings) => {
+    const pl = planRoom({ room: 'kitchen', points: pts, openings });
+    const it = pl.items.find((i) => i.type === 'kitchen_run');
+    const t = it.rotation_deg * Math.PI / 180;
+    const side = it.options.fridge === 'right' ? 1 : -1;
+    return [it.position[0] + Math.cos(t) * side * (it.size.width / 2 - 350), it.position[1] + Math.sin(t) * side * (it.size.width / 2 - 350)];
+  };
+  const k1 = fr(rect(6000, 4200), [{ edge: 1, offset: 4800, width: 900, height: 2100 }]);
+  const k2 = fr([[0, 0], [0, 4200], [6000, 4200], [6000, 0]], [{ edge: 4, offset: 300, width: 900, height: 2100 }]);
+  const nearCorner = (q) => [[0, 0], [6000, 0], [6000, 4200], [0, 4200]].some((c) => Math.hypot(q[0] - c[0], q[1] - c[1]) < 800);
+  check('1.8 the fridge stands at a corner end of the run, in a room drawn either way round', nearCorner(k1) && nearCorner(k2), JSON.stringify([k1, k2]));
+}
+received.length = 0;
+r = await S.tool('furnish_room', { room: 'bedroom', name: 'Phòng ngủ 2', points: [[0, 0], [4000, 0], [4000, 3600], [0, 3600]],
+  openings: [{ edge: 1, offset: 300, width: 900, height: 2100, tag: 'DR-01 Cửa' }], style: 'japandi' });
+let fr = JSON.parse(r.txt);
+check('1.8 furnish_room: dry_run by default - the plan comes back (Vietnamese names from the room name) and nothing is sent to SketchUp',
+  fr.dry_run === true && received.length === 0 && fr.items.some((i) => i.tag === 'FN-04 Giường' && i.name === 'FN-04 Phòng ngủ 2 - Giường')
+  && fr.materials.wood === 'Gỗ - Japandi' && fr.footprints === undefined && /dry_run=false/.test(fr.next), r.txt.slice(0, 500));
+behaviours.set('furnish', [{ reply: (q) => ({ items: q.params.items.map((it, i) => ({ id: 100 + i, name: it.name, tag: it.tag, bounds_mm: {} })), count: q.params.items.length, room: { id: 5, name: q.params.room } }) }]);
+r = await S.tool('furnish_room', { room: 'bedroom', name: 'Phòng ngủ 2', points: [[0, 0], [4000, 0], [4000, 3600], [0, 3600]],
+  openings: [{ edge: 1, offset: 300, width: 900, height: 2100 }], style: 'japandi', dry_run: false, tags: { bed: 'FN-12 Giường gỗ sồi 1m6' } });
+fr = JSON.parse(r.txt);
+const fq = received.find((q) => q.cmd === 'furnish');
+check('1.8 furnish_room dry_run=false: one furnish command with the pieces, their tag styles, the materials and colours of the style, the room group',
+  fq && fq.params.room === 'Phòng ngủ 2' && fq.params.language === 'vi' && fq.params.items.length === fr.built.length
+  && fq.params.items.every((it) => it.tag_style && it.tag_style.folder) && fq.params.items.find((it) => it.type === 'bed').tag === 'FN-12 Giường gỗ sồi 1m6'
+  && fq.params.material_colors.wood === STYLES.japandi.wood && fr.room_group.name === 'Phòng ngủ 2', JSON.stringify(fq && fq.params).slice(0, 600));
+received.length = 0;
+await S.tool('insert_furniture', { type: 'kitchen_run', size: { width: 3600 }, options: { fridge: 'left', wall_cabinets: false }, tag: 'JN-02 Kitchen' });
+const kq = received.find((q) => q.cmd === 'insert_furniture');
+check('1.8 insert_furniture: the new types and their options are forwarded', kq && kq.params.type === 'kitchen_run' && kq.params.options.fridge === 'left'
+  && kq.params.options.wall_cabinets === false && kq.params.size.width === 3600, JSON.stringify(kq && kq.params));
 received.length = 0;
 await S.tool('create_room', { name: 'Study', points: [[0, 0], [3000, 0], [3000, 3000], [0, 3000]], walls: { tag: 'WL-01 Paint' },
   openings: [{ edge: 1, width: 900, height: 2100, reveal: 200, tag: 'DR-01 Door' }], labels: { reveal: 'Laibung' } });

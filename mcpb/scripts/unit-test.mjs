@@ -1228,10 +1228,10 @@ check('install: has rbz path', typeof j.rbz_path === 'string' && fs.existsSync(j
     const bx = (name, w, d, h, group = false) => R.def(name, { group, solids: [{ box: [0, 0, 0, w, d, h] }] });
     R.roots = [R.kid(bx('Floor lamp', 300, 300, 1600), { at: [0, 0, 0] }), R.kid(bx('Outdoor chair', 600, 600, 800), { at: [2000, 0, 0] }), R.kid(bx('Wall cabinet', 800, 350, 700), { at: [4000, 0, 900] }),
       R.kid(bx('Tủ đầu giường', 500, 400, 500), { at: [6000, 0, 0] }), R.kid(bx('Wall 200', 4000, 200, 2700), { at: [0, 3000, 0] }), R.kid(bx('Sàn gỗ', 5000, 4000, 15), { at: [0, 5000, 0] }),
-      R.kid(bx('Stool', 400, 400, 450), { at: [8000, 0, 0] })];
+      R.kid(bx('Stool', 400, 400, 450), { at: [8000, 0, 0] }), R.kid(bx('', 15, 1, 1850), { at: [9000, 0, 0] })];
     f = findItems(R.tree(), { exclude_names: ['stool'] });
-    check('1.9 review: "Floor lamp", "Outdoor chair" and "Wall cabinet" are furniture; a wall and a floor by name and shape are passed over and listed, so is a name the user gives',
-      f.items.map((i) => i.name).join() === 'Floor lamp,Outdoor chair,Wall cabinet,Tủ đầu giường' && f.skipped.excluded_name === 3 && f.skipped.excluded.map((e) => e.name).join() === 'Wall 200,Sàn gỗ,Stool', JSON.stringify([f.items.map((i) => i.name), f.skipped]));
+    check('1.9 review: "Floor lamp", "Outdoor chair" and "Wall cabinet" are furniture; a wall and a floor by name and shape are passed over and listed, so is a name the user gives; an upright strip 15 mm wide is too small',
+      f.items.map((i) => i.name).join() === 'Floor lamp,Outdoor chair,Wall cabinet,Tủ đầu giường' && f.skipped.excluded_name === 3 && f.skipped.small === 1 && f.skipped.excluded.map((e) => e.name).join() === 'Wall 200,Sàn gỗ,Stool', JSON.stringify([f.items.map((i) => i.name), f.skipped]));
 
     R = new FakeModel();
     const carcass = R.def('', { solids: [{ box: [0, 20, 0, 1600, 580, 2200] }] });

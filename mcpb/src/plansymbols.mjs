@@ -220,7 +220,7 @@ export function findItems(tree, options = {}) {
         // faces drawn straight into this group, next to its children: a piece when they have the size of one
         const lb = boxOf(def.ob, t);
         const lx = lb[3] - lb[0], ly = lb[4] - lb[1], lz = lb[5] - lb[2];
-        if (Math.max(lx, ly) <= o.max_size && Math.max(lx, ly, lz) >= o.min_size && lz >= 100 && lb[2] < zTop && lb[5] > o.z_from - 50) {
+        if (Math.max(lx, ly) <= o.max_size && Math.max(lx, ly) >= o.min_size && lz >= 100 && lb[2] < zTop && lb[5] > o.z_from - 50) {
           items.push({ ...node(), box: lb, size: [lx, ly, lz].map(Math.round), own_only: true, kind: 'loose' });
           loose = 'piece';
         } else { skipped.loose_faces += def.nf; loose = def.nf; }
@@ -253,7 +253,8 @@ export function findItems(tree, options = {}) {
       items.push({ ...node(), kind: 'depth' });
       return;
     }
-    if (Math.max(sx, sy, sz) < o.min_size) { skipped.small++; return; }
+    // on a plan the footprint counts: an upright strip of glass or a trim 15 mm wide is not a piece
+    if (Math.max(sx, sy) < o.min_size) { skipped.small++; return; }
     if (Math.max(sx, sy) > o.max_size) {
       if (kids.length) {
         // many small parts in a row (the slats of a screen, the uprights of a shelf): one long piece

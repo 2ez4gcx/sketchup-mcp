@@ -113,6 +113,10 @@ module SuMcpOffline
       def inverse
         Transformation.new(-@dx, -@dy, -@dz)
       end
+
+      def to_a
+        [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, @dx, @dy, @dz, 1.0]
+      end
     end
   end
 
@@ -131,11 +135,35 @@ module SuMcpOffline
       def initialize(name)
         @name = name
       end
+
+      def visible?
+        true
+      end
     end
     LAYER0 = Layer.new('Layer0')
 
+    class ComponentInstance
+    end
+
+    # What a group or a component is made of (for the commands that read the tree of the model).
+    class Definition
+      attr_reader :name, :entities, :entityID
+
+      @@ids = 9000
+      def initialize(name, entities)
+        @name = name
+        @entities = entities
+        @entityID = (@@ids += 1)
+      end
+
+      def group?
+        true
+      end
+    end
+
     class Group
       attr_reader :name, :layer, :entityID
+      attr_accessor :definition, :at
 
       @@ids = 0
       def initialize(name, tag)
@@ -145,7 +173,15 @@ module SuMcpOffline
       end
 
       def transformation
-        Geom::Transformation.new
+        @at ? Geom::Transformation.new(*@at) : Geom::Transformation.new
+      end
+
+      def hidden?
+        false
+      end
+
+      def material
+        nil
       end
 
       def get_attribute(_dict, _key)
@@ -178,6 +214,22 @@ module SuMcpOffline
 
       def reversed_in?(face)
         @rev[face]
+      end
+
+      def layer
+        LAYER0
+      end
+
+      def soft?
+        false
+      end
+
+      def smooth?
+        false
+      end
+
+      def hidden?
+        false
       end
     end
 
@@ -219,6 +271,10 @@ module SuMcpOffline
 
       def valid?
         true
+      end
+
+      def hidden?
+        false
       end
 
       def self.newell(pts)
@@ -283,38 +339,62 @@ module SuMcpOffline
         contains?(p) ? PointInside : PointOutside
       end
 
-      # a triangle of the face: an ear of its outline
+      # the triangles of the face: the ears of its outline, cut off one by one (the first one is polygon 1)
       def mesh(_flags = 0)
         pts = loop_points(outer_loop)
         n = normal
-        m = pts.size
-        tri = nil
-        m.times do |i|
-          a = pts[(i - 1) % m]
-          b = pts[i]
-          c = pts[(i + 1) % m]
-          turn = (b - a).cross(c - b)
-          next unless turn.dot(n) > 1e-9
-          ctr = Geom::Point3d.new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0)
-          next unless contains?(ctr)
-          tri = [a, b, c]
-          break
-        end
-        t = tri || pts[0, 3]
-        Struct.new(:tri) do
-          def polygon_points_at(_i)
-            tri
+        rest = pts.dup
+        tris = []
+        while rest.size > 3
+          m = rest.size
+          ear = nil
+          m.times do |i|
+            a = rest[(i - 1) % m]
+            b = rest[i]
+            c = rest[(i + 1) % m]
+            turn = (b - a).cross(c - b)
+            next unless turn.dot(n) > 1e-9
+            ctr = Geom::Point3d.new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0)
+            next unless contains?(ctr)
+            # an ear holds no other corner of the outline
+            next if rest.any? { |q| !q.equal?(a) && !q.equal?(b) && !q.equal?(c) && [[a, b], [b, c], [c, a]].all? { |u, v| (v - u).cross(q - u).dot(n) > 1e-9 } }
+            ear = i
+            tris << [a, b, c]
+            break
           end
-        end.new(t)
+          break unless ear
+          rest.delete_at(ear)
+        end
+        tris << rest if rest.size == 3
+        tris = [pts[0, 3]] if tris.empty?
+        Struct.new(:tris) do
+          def count_polygons
+            tris.size
+          end
+
+          def polygon_points_at(i)
+            tris[i - 1] || tris[0]
+          end
+        end.new(tris)
       end
     end
 
     # The model: every face built in a test, for the ray tests.
     class Model
-      attr_reader :world
+      attr_reader :world, :entities, :definitions
 
       def initialize
         @world = []
+        @entities = []
+        @definitions = []
+      end
+
+      def title
+        'offline'
+      end
+
+      def materials
+        []
       end
 
       def layers
@@ -409,6 +489,23 @@ module SuMcpOffline
       face([[x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1]])
       face([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]])
       self
+    end
+
+    # the faces and edges built so far as one definition; place puts an instance of it into the model
+    def definition
+      @definition ||= begin
+        d = Sketchup::Definition.new(@group.name, @faces + @e.values)
+        Sketchup::MODEL.definitions << d
+        d
+      end
+    end
+
+    def place(dx = 0, dy = 0, dz = 0, into = Sketchup::MODEL.entities)
+      g = Sketchup::Group.new(@group.name, @group.layer.name == 'Layer0' ? nil : @group.layer.name)
+      g.definition = definition
+      g.at = [dx / 25.4, dy / 25.4, dz / 25.4]
+      into << g
+      g
     end
 
     # an outline in the XZ plane at y0 (with holes), pushed d towards +Y
@@ -629,6 +726,44 @@ module SuMcpOffline
   a = measure([bulk])['CL-23 T']
   check('box bulkhead with a long solid against one end: that end is hidden (1.20 + 2 long sides 2.40 + the free end 0.09)',
         a['down'] + a['box_low'] + a['box_tall'], 3.69)
+
+  # ---- plan_symbols: the tree and the meshes the server reads (nothing is changed)
+  fresh
+  Sketchup::MODEL.entities.clear
+  Sketchup::MODEL.definitions.clear
+  desk = Part.new('Desk', nil).box(0, 0, 0, 1000, 500, 700)
+  desk.place(0, 0, 0)
+  desk.place(2000, 300, 0)
+  ell = Part.new('L top', 'FN-01 Desk')
+  ell.face([[0, 0, 750], [1600, 0, 750], [1600, 700, 750], [700, 700, 750], [700, 1600, 750], [0, 1600, 750]])
+  holder = Sketchup::Definition.new('Room', [])
+  Sketchup::MODEL.definitions << holder
+  ell.place(100, 100, 0, holder.entities)
+  room = Sketchup::Group.new('Room', nil)
+  room.definition = holder
+  Sketchup::MODEL.entities << room
+  t = E.cmd_plan_tree({})
+  d0 = t['defs'][0]
+  check('plan_tree: a definition used twice is listed once, with two instances at the top', [t['defs'].size, t['roots'].size, t['roots'].map { |k| k['def'] }], [3, 3, [0, 0, 1]])
+  check('plan_tree: the box 1000 x 500 x 700 has 6 faces, 12 edges and its own box in mm', [d0['nf'], d0['ne'], d0['ob']], [6, 12, [0.0, 0.0, 0.0, 1000.0, 500.0, 700.0]])
+  check('plan_tree: the moments count each edge end (24) and sum x (12000)', [d0['m'][0], d0['m'][1]], [24.0, 12_000.0])
+  check('plan_tree: the second instance stands at 2000, 300, 0 with unit axes', t['roots'][1]['t'], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2000.0, 300.0, 0.0])
+  kid = t['defs'][1]['kids'][0]
+  check('plan_tree: the child of the room keeps its name, its tag and its place', [kid['name'], kid['tag'], kid['t'][9, 3], t['defs'][kid['def']]['nf']], ['L top', 'FN-01 Desk', [100.0, 100.0, 0.0], 1])
+  g = E.cmd_plan_geometry('defs' => [d0['ref']])['geo'][d0['ref'].to_s]
+  check('plan_geometry: 8 points, 12 triangles (2 a face), 12 edges each between two faces',
+        [g['p'].size / 3, g['t'].size / 3, g['f'], g['e'].size / 5, g['e'].each_slice(5).all? { |e| e[3] >= 0 && e[4] >= 0 && e[3] != e[4] }],
+        [8, 12, [2] * 6, 12, true])
+  le = t['defs'][kid['def']]
+  gl = E.cmd_plan_geometry('defs' => [le['ref']])['geo'][le['ref'].to_s]
+  area = gl['t'].each_slice(3).inject(0.0) do |sum, (a, b, c)|
+    pa, pb, pc = [a, b, c].map { |i| gl['p'][i * 3, 3] }
+    sum + ((pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])).abs / 2.0
+  end
+  check('plan_geometry: the L-shaped top is 4 triangles of 1.75 m2 in all, its 6 edges have one face', [gl['f'], (area / 1e6).round(3), gl['e'].each_slice(5).map { |e| e[4] }.uniq], [[4], 1.75, [-1]])
+  ts = E.cmd_plan_tree('entity_ids' => [room.entityID])
+  check('plan_tree: with entity_ids the whole model is still sent, with the ids asked for', [ts['roots'].size, ts['scope']], [3, [room.entityID]])
+  check('plan_geometry: an unknown definition is refused', (E.cmd_plan_geometry('defs' => [1]) rescue 'refused'), 'refused')
 
   puts "\n#{@pass} PASS, #{@fail.size} FAIL"
   RESULT = { 'pass' => @pass, 'fail' => @fail }.freeze

@@ -23,7 +23,7 @@ end
 
 module KhuongDoan
   module SuMcp
-    VERSION      = '1.8.0'.freeze
+    VERSION      = '1.9.0'.freeze
     HOST         = '127.0.0.1'.freeze
     DEFAULT_PORT = 9876
     IN_TO_MM     = 25.4
@@ -325,7 +325,7 @@ module KhuongDoan
     end
 
     COMMANDS = %w[
-      ping model_info list_tags list_components list_materials selection_info
+      ping model_info list_tags list_components list_materials selection_info plan_tree plan_geometry
       quantity_takeoff measure_tags create_box create_shape create_lines insert_component
       transform_entities set_material set_tag create_tags make_group delete_entities select_entities
       create_room check_model create_scenes check_design export_for_render insert_furniture furnish
@@ -633,6 +633,180 @@ module KhuongDoan
       limit = [(p['limit'] || 200).to_i, 0].max
       sel = model.selection.to_a
       { 'count' => sel.size, 'items' => sel.first(limit).map { |e| entity_summary(e) } }
+    end
+
+    # ------------------------------------------------------------------
+    # plan_symbols: the instance tree and the meshes of the model, read only. The server finds the pieces of
+    # furniture in the tree and draws their 2D symbols; nothing is changed in the model and no Undo step is made.
+    # ------------------------------------------------------------------
+    # Axes (with the scale) and origin in mm: [xx,xy,xz, yx,yy,yz, zx,zy,zz, ox,oy,oz].
+    def self.plan_matrix(tr)
+      a = tr.to_a
+      w = a[15].to_f
+      w = 1.0 if w.abs < 1e-12
+      ax = [a[0], a[1], a[2], a[4], a[5], a[6], a[8], a[9], a[10]].map { |v| (v / w).round(7) }
+      ax + [a[12], a[13], a[14]].map { |v| (v / w * IN_TO_MM).round(3) }
+    end
+
+    def self.plan_definition(e)
+      e.respond_to?(:definition) ? e.definition : e.entities.parent
+    end
+
+    def self.plan_kid(e, tr, ctx, visit)
+      mat = e.respond_to?(:material) ? e.material : nil
+      { 'id' => e.entityID, 'def' => visit.call(plan_definition(e)), 'name' => utf8(e.name), 'tag' => tag_name(e.layer),
+        'mat' => mat ? utf8(mat.display_name) : nil, 'hid' => mt_visible?(e, ctx) ? false : true, 't' => plan_matrix(tr) }
+    end
+
+    # Each definition once: counts, the box of its own faces and edges, the moments of its own edge ends (for
+    # "the same shape" without reading the mesh) and its children.
+    def self.cmd_plan_tree(p)
+      m = model
+      # inside an open group or component SketchUp gives the places of its entities in model coordinates: the tree would be wrong
+      if m.respond_to?(:active_path) && m.active_path && !m.active_path.empty?
+        raise ArgumentError, 'A group or component is open for editing in SketchUp: close it (click outside it) and call again'
+      end
+      ctx = { 'shown' => {}, 'hidden' => p['include_hidden'] ? true : false }
+      defs = []
+      index = {}
+      faces = 0
+      visit = nil
+      visit = lambda do |d|
+        key = d.entityID
+        return index[key] if index.key?(key)
+        i = defs.size
+        index[key] = i
+        row = { 'ref' => key, 'name' => utf8(d.name), 'group' => d.group? ? true : false }
+        defs << row
+        nf = 0
+        ne = 0
+        mo = Array.new(10, 0.0)
+        box = nil
+        kids = []
+        d.entities.each do |e|
+          if e.is_a?(Sketchup::Edge)
+            next unless ctx['hidden'] || layer_shown?(e.layer, ctx)
+            around = e.faces
+            next if !around.empty? && around.none? { |f| mt_visible?(f, ctx) } # the edge of hidden faces only
+            ne += 1
+            [e.start.position, e.end.position].each do |q|
+              x = q.x * IN_TO_MM
+              y = q.y * IN_TO_MM
+              z = q.z * IN_TO_MM
+              mo[0] += 1
+              mo[1] += x
+              mo[2] += y
+              mo[3] += z
+              mo[4] += x * x
+              mo[5] += x * y
+              mo[6] += x * z
+              mo[7] += y * y
+              mo[8] += y * z
+              mo[9] += z * z
+              if box
+                box[0] = x if x < box[0]
+                box[1] = y if y < box[1]
+                box[2] = z if z < box[2]
+                box[3] = x if x > box[3]
+                box[4] = y if y > box[4]
+                box[5] = z if z > box[5]
+              else
+                box = [x, y, z, x, y, z]
+              end
+            end
+          elsif e.is_a?(Sketchup::Face)
+            nf += 1 if mt_visible?(e, ctx)
+          elsif mt_container?(e)
+            kids << plan_kid(e, e.transformation, ctx, visit)
+          end
+        end
+        faces += nf
+        row['nf'] = nf
+        row['ne'] = ne
+        row['ob'] = box ? box.map { |v| v.round(2) } : nil
+        row['m'] = mo.map { |v| v.round(3) }
+        row['kids'] = kids
+        i
+      end
+      # always the whole model: the server finds the entities asked for in it, each at its place (also inside other groups)
+      roots = []
+      loose = 0
+      m.entities.each do |e|
+        if mt_container?(e)
+          roots << plan_kid(e, e.transformation, ctx, visit)
+        elsif e.is_a?(Sketchup::Face)
+          loose += 1
+        end
+      end
+      scope = nil
+      if p['selection']
+        scope = m.selection.to_a.select { |e| mt_container?(e) }.map(&:entityID)
+        raise ArgumentError, 'No group or component is selected in SketchUp' if scope.empty?
+      elsif p['entity_ids'] && !p['entity_ids'].empty?
+        scope = Array(p['entity_ids']).map(&:to_i)
+      end
+      { 'model' => utf8(m.title), 'unit' => 'mm', 'defs' => defs, 'roots' => roots, 'scope' => scope, 'loose_faces' => loose, 'faces' => faces,
+        'materials' => m.materials.map { |x| utf8(x.display_name) }, 'tags' => m.layers.map { |l| utf8(l.name) } }
+    end
+
+    # The mesh of the definitions asked for (by the "ref" of plan_tree), in their own coordinates, mm:
+    # p points, t triangles (3 point numbers each), f triangles per face, e edges [a, b, flags, face, face]
+    # (flags: 1 soft, 2 smooth, 4 hidden; face -1 = none).
+    def self.cmd_plan_geometry(p)
+      refs = Array(p['defs']).map(&:to_i)
+      raise ArgumentError, 'defs: the "ref" numbers of plan_tree' if refs.empty?
+      ctx = { 'shown' => {}, 'hidden' => p['include_hidden'] ? true : false }
+      by = {}
+      model.definitions.each { |d| by[d.entityID] = d }
+      out = {}
+      refs.each do |ref|
+        d = by[ref]
+        raise ArgumentError, "Definition #{ref} not found: the model changed, read the tree again" unless d
+        out[ref.to_s] = plan_mesh(d, ctx)
+      end
+      { 'geo' => out }
+    end
+
+    def self.plan_mesh(d, ctx)
+      pts = []
+      vidx = {}
+      add = lambda do |q|
+        key = [(q.x * IN_TO_MM).round(2), (q.y * IN_TO_MM).round(2), (q.z * IN_TO_MM).round(2)]
+        i = vidx[key]
+        unless i
+          i = pts.size / 3
+          vidx[key] = i
+          pts.concat(key)
+        end
+        i
+      end
+      tris = []
+      counts = []
+      fidx = {}
+      d.entities.each do |e|
+        next unless e.is_a?(Sketchup::Face) && mt_visible?(e, ctx)
+        mesh = e.mesh(0)
+        n = 0
+        (1..mesh.count_polygons).each do |i|
+          tri = mesh.polygon_points_at(i)
+          next unless tri && tri.size == 3
+          tris << add.call(tri[0]) << add.call(tri[1]) << add.call(tri[2])
+          n += 1
+        end
+        fidx[e] = counts.size
+        counts << n
+      end
+      edges = []
+      d.entities.each do |e|
+        next unless e.is_a?(Sketchup::Edge)
+        next unless ctx['hidden'] || layer_shown?(e.layer, ctx)
+        all = e.faces
+        fs = all.map { |f| fidx[f] }.compact
+        next if !all.empty? && fs.empty? # the edge of hidden faces only
+        flag = (e.soft? ? 1 : 0) | (e.smooth? ? 2 : 0) | (e.hidden? ? 4 : 0)
+        edges << add.call(e.start.position) << add.call(e.end.position) << flag << (fs[0] || -1) << (fs[1] || -1)
+      end
+      { 'p' => pts, 't' => tris, 'f' => counts, 'e' => edges }
     end
 
     # Quantity takeoff: walks the whole model recursively, sums face area (m2),

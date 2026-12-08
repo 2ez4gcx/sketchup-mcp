@@ -14,6 +14,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { planRoom, ROOM_TYPES, STYLES } from './furnish.mjs';
+import { findItems, planSymbols, scopeTree, toDxf } from './plansymbols.mjs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -34,7 +35,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 //  - model-editing commands (one Undo step): may already have run, check first, undo if duplicated;
 //  - commands without an Undo step (undo, save/open/export file): may already have run, check first, do NOT use undo.
 const READ_ONLY_CMDS = new Set(['ping', 'model_info', 'list_tags', 'list_components', 'list_materials',
-  'selection_info', 'quantity_takeoff', 'measure_tags', 'check_model', 'check_design', 'screenshot', 'set_view', 'select_entities']);
+  'selection_info', 'plan_tree', 'plan_geometry', 'quantity_takeoff', 'measure_tags', 'check_model', 'check_design', 'screenshot', 'set_view', 'select_entities']);
 const NO_UNDO_CMDS = new Set(['undo', 'save_model', 'open_model', 'new_model', 'export_file', 'export_png', 'export_for_render']);
 
 function afterSendHint(cmd) {
@@ -348,6 +349,10 @@ const server = new McpServer(
         'plan and its assumptions in their words; build with create_room, then furnish_room, then show screenshots and let ' +
         'them change things before going on. Never leave a room with only a bed or only a sofa: a finished room has storage, ' +
         'lighting, curtains and something on the walls.',
+      '12. Furniture for a 2D drawing (for example with AutoCAD MCP): plan_symbols gives one block per kind of piece and one ' +
+        'insert per piece; do not write run_ruby code that cuts the model into loose lines. On a model you did not build, call ' +
+        'it with list_only=true first, tell the user what was found, passed over and left without a name, then write the DXF ' +
+        'or JSON file. It only reads the model.',
     ].join('\n'),
   },
 );
@@ -1873,6 +1878,118 @@ bridgeTool('open_model',
 bridgeTool('new_model',
   'Create a new (empty) model.',
   {}, DESTRUCTIVE);
+
+// ---------------------------------------------------------------- furniture as 2D plan symbols
+const PlanPath = (what) => opt(Str).describe(`${what} (absolute path, e.g. D:/Export/furniture.${what.startsWith('DXF') ? 'dxf' : 'json'})`);
+const StrList = jsonish(z.array(Str));
+
+server.registerTool('plan_symbols', {
+  description:
+    'The furniture of the 3D model as 2D plan symbols for a CAD drawing: one symbol (block) per kind of piece and one insert per ' +
+    'piece, instead of loose lines. Reads the model only: nothing in SketchUp is changed, so it is safe on a model someone else built. ' +
+    'Works without tags or names: a piece is the first group or component, going down from the top, that carries an item tag ' +
+    '(FN, JN, SN, EQ, DE), that you name (names, tags, entity_ids, selection), or that has the size of a piece of furniture and ' +
+    'does not hold several pieces; a chair made of groups named after materials is one piece. The same component, and the same ' +
+    'shape in separate groups (also turned or mirrored), become one symbol. Each symbol is the top view of the piece in its own ' +
+    'axes: the real outline (not a bounding box), the edges seen from above, and, for a piece higher than cut_height, the cut ' +
+    'lines on their own layer. Result: symbols (name, size W x D x H, count), unnamed (pieces without a name or a tag, for the ' +
+    'user to name), skipped and holders (what was passed over and what was opened, to adjust min_size, max_size, depth, names). ' +
+    'dxf_path writes a DXF with one BLOCK per symbol and one INSERT per piece (AutoCAD MCP: import_drawing with explode=false); ' +
+    'json_path writes the symbols as entities {type: "polyline", points, closed, layer} relative to the base point and the ' +
+    'inserts {symbol, at, rotation, scale, layer} (AutoCAD MCP: insert_plan_symbols {json_path} where it has that tool, else ' +
+    'define_block, then draw_entities type=block with the scale as given: [1, -1] is a mirrored piece). list_only=true ' +
+    'lists the pieces found without reading any mesh: use it first on a large model. Units mm, Y up, angles in degrees ' +
+    'counter-clockwise.',
+  inputSchema: {
+    entity_ids: opt(Ids).describe('Look only inside these groups/components'),
+    selection: z.boolean().default(false).describe('Look only inside the current selection'),
+    items: z.enum(['auto', 'as_given']).default('auto').describe('as_given: each entity given (entity_ids or selection) is one piece'),
+    names: opt(StrList).describe('Only the groups/components whose name contains one of these texts are pieces (accents and case do not count)'),
+    tags: opt(StrList).describe('Only the groups/components on a tag containing one of these texts are pieces'),
+    codes: opt(StrList).describe('Tag codes that mark a piece (default FN, JN, SN, EQ, DE)'),
+    exclude_names: opt(StrList).describe('Whole words: a group/component with one of them in its name is passed over. Things named wall, door, window, column, floor, ceiling, beam, stair (English or Vietnamese) and shaped like one are always passed over; skipped.excluded lists them'),
+    depth: opt(z.number().int().min(0).max(12)).describe('Take the pieces at this nesting depth (0 = top level) instead of guessing'),
+    min_size: opt(z.number().positive()).describe('Smaller things are passed over (default 150 mm)'),
+    max_size: opt(z.number().positive()).describe('A group longer than this on plan is opened and its children looked at (default 3200 mm)'),
+    z_from: z.number().default(0).describe('Level of the floor (mm)'),
+    z_top: opt(z.number().positive()).describe('Things that start this high above the floor are left out: ceilings, ceiling lights (default 2200)'),
+    cut_height: opt(z.number().positive()).describe('Height of the plan cut above the floor (default 1200)'),
+    cut: z.boolean().default(true).describe('false: every piece is drawn whole, seen from above'),
+    detail: z.enum(['outline', 'normal', 'fine']).default('normal').describe('outline: outlines only; fine: more and shorter lines'),
+    max_lines: opt(z.number().int().min(0).max(5000)).describe('Most detail lines kept in one symbol, the longest first (normal 120, fine 600)'),
+    merge_gap: opt(z.number().min(0)).describe('Parts of one piece closer than this get one outline, e.g. the slats of a screen (default: only when a piece has more than 24 outlines)'),
+    match_geometry: z.boolean().default(true).describe('Compare the shape of separate groups, so copies that are no longer one definition share a symbol'),
+    include_hidden: z.boolean().default(false),
+    layers: opt(jsonish(z.record(Str, Str))).describe('CAD layer by tag code and kind, e.g. {"FN": "A-FURN", "JN": "A-FLOR-CASE", "loose": "A-FURN", "tall": "A-FLOR-CASE", "cut": "A-FURN-CUT"}'),
+    max_faces: opt(z.number().int().positive()).describe('Most faces read from the model (default 3,000,000); pieces beyond it are drawn as rectangles'),
+    list_only: z.boolean().default(false),
+    dxf_path: PlanPath('DXF file to write'),
+    json_path: PlanPath('JSON file to write'),
+    overwrite: Overwrite,
+  },
+  annotations: EDIT_IDEMPOTENT,
+}, async (args) => {
+  const { dxf_path: dxf, json_path: json, overwrite, list_only: listOnly, entity_ids: ids, selection, include_hidden: hidden, ...opts } = args;
+  for (const p of [dxf, json]) {
+    if (!p) continue;
+    if (!path.isAbsolute(p)) throw new Error(`The path must be absolute (e.g. D:/Export/furniture.dxf), got: ${p}`);
+    if (!overwrite && (await exists(path.resolve(p)))) throw new Error(`${p} already exists: ask the user before replacing it (overwrite=true), or choose another file name.`);
+  }
+  if (dxf && json && path.resolve(dxf).toLowerCase() === path.resolve(json).toLowerCase()) throw new Error('dxf_path and json_path are the same file: give two names.');
+  if (selection && ids && ids.length) throw new Error('Give entity_ids or selection=true, not both.');
+  if (opts.items === 'as_given' && !selection && !(ids && ids.length)) throw new Error('items "as_given" needs entity_ids or selection=true.');
+  const whole = await call('plan_tree', { entity_ids: ids ?? undefined, selection, include_hidden: hidden });
+  if (!whole || !Array.isArray(whole.defs)) throw new Error('The SketchUp bridge is older than this server: run install_sketchup_bridge and restart SketchUp.');
+  // the entities to look into, each at its place in the model (also when it lies inside other groups)
+  let tree = whole;
+  const scopeNotes = [];
+  if (selection || (ids && ids.length)) {
+    const scoped = scopeTree(whole, whole.scope ?? ids ?? []);
+    if (!scoped.tree.roots.length) throw new Error(selection ? 'No group or component is selected in SketchUp.' : `No group or component with id ${(ids ?? []).join(', ')} in the model (ids change when the model is opened again).`);
+    if (scoped.missing.length) scopeNotes.push(`not found, or not a group or component: id ${scoped.missing.join(', ')}`);
+    tree = scoped.tree;
+    tree.loose_faces = 0;
+  }
+  const options = { ...opts, include_hidden: hidden };
+  if (listOnly) {
+    const found = findItems(tree, options);
+    const rows = found.items.map((i) => ({ id: i.id, name: i.name || null, source_name: i.source_name || null, tag: i.tag, size: i.size, found_by: i.kind, path: i.path.filter(Boolean).join(' > ') || null }));
+    return text({
+      model: tree.model, pieces: rows.length, items: rows.slice(0, 150), more: rows.length > 150 ? rows.length - 150 : undefined,
+      skipped: found.skipped, holders: found.holders, faces_in_model: tree.faces, notes: scopeNotes.length ? scopeNotes : undefined,
+    });
+  }
+  const fetchGeo = async (indexes) => {
+    const r = await call('plan_geometry', { defs: indexes.map((i) => tree.defs[i].ref), include_hidden: hidden });
+    return Object.fromEntries(indexes.map((i) => [i, r.geo[String(tree.defs[i].ref)]]));
+  };
+  const r = await planSymbols(tree, fetchGeo, options);
+  const files = {};
+  const full = {
+    unit: 'mm', model: tree.model, cut_height: r.cut_height,
+    how_to: 'CAD: one block per symbol (entities relative to base), one insert per instance (at, rotation in degrees, scale [x, y]: y = -1 is a mirrored piece).',
+    symbols: r.symbols, instances: r.instances, unnamed: r.unnamed,
+  };
+  if (json) { await fs.mkdir(path.dirname(path.resolve(json)), { recursive: true }); await fs.writeFile(path.resolve(json), JSON.stringify(full)); files.json = path.resolve(json); }
+  if (dxf) { await fs.mkdir(path.dirname(path.resolve(dxf)), { recursive: true }); await fs.writeFile(path.resolve(dxf), toDxf(r), 'latin1'); files.dxf = path.resolve(dxf); }
+  const points = r.symbols.reduce((s, x) => s + x.points, 0);
+  const inline = points <= 2500 && r.symbols.length <= 80;
+  const inFile = json || dxf ? 'in the file' : 'pass json_path or dxf_path to get them all';
+  const byLayer = {};
+  for (const i of r.instances) byLayer[i.layer] = (byLayer[i.layer] ?? 0) + 1;
+  const notes = [...scopeNotes, ...r.notes];
+  if (!r.instances.length) notes.push('No piece found: try list_only=true, another depth or max_size, or name the pieces (names, tags, entity_ids).');
+  if (!inline && !json && !dxf) notes.push('The symbols are too large to list here: pass dxf_path or json_path to get them.');
+  return text({
+    model: tree.model, pieces: r.instances.length, symbols_count: r.symbols.length, by_layer: byLayer, cut_height: r.cut_height, files: Object.keys(files).length ? files : undefined,
+    symbols: r.symbols.slice(0, 80).map(({ entities, ...s }) => (inline ? { ...s, entities } : s)),
+    symbols_more: r.symbols.length > 80 ? `${r.symbols.length - 80} more symbols (the ones with the fewest pieces): ${inFile}` : undefined,
+    instances: r.instances.length <= 60 ? r.instances : undefined,
+    instances_note: r.instances.length > 60 ? `${r.instances.length} inserts: in the file${json || dxf ? '' : ' (pass json_path or dxf_path)'}` : undefined,
+    unnamed: r.unnamed.length ? r.unnamed.slice(0, 60) : undefined, unnamed_more: r.unnamed.length > 60 ? `${r.unnamed.length - 60} more without a name: ${inFile}` : undefined, skipped: r.skipped, holders: r.holders.length ? r.holders : undefined,
+    notes: notes.length ? notes : undefined,
+  });
+});
 
 // ---------------------------------------------------------------- install the Ruby bridge into SketchUp
 // main.rb first, loader su_mcp.rb last: if something fails in between, SketchUp never loads a loader without main.rb.

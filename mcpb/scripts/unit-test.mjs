@@ -8,6 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkVersions } from './versions.mjs';
 import { planRoom, reach, ROOM_TYPES, STYLES } from '../src/furnish.mjs';
+import { findItems, gather, junkName, planSymbols, scopeTree, toDxf } from '../src/plansymbols.mjs';
+import { FakeModel, chair } from './plan-model.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = process.argv[2] || path.join(ROOT, 'dist', 'bundle', 'server', 'index.mjs');
@@ -1042,6 +1044,285 @@ check('install a second time -> unchanged', j.results[0] && j.results[0].status 
 j = await inst({ versions: ['2019'] });
 check('install versions=[2019] -> skipped', j.results[0] && j.results[0].status === 'skipped', JSON.stringify(j));
 check('install: has rbz path', typeof j.rbz_path === 'string' && fs.existsSync(j.rbz_path), JSON.stringify(j.rbz_path));
+
+// 30 (1.9.0): plan_symbols - the pieces of a model nobody tagged, their 2D symbols and the inserts
+{
+  const names = (r) => r.symbols.map((s) => `${s.name} x${s.count}`).join(', ');
+  // every insert, drawn from its symbol, covers the piece in the model (the footprint of the mesh, in world coordinates)
+  const placed = (r, i) => {
+    const s = r.symbols.find((x) => x.name === i.symbol);
+    const a = (i.rotation * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
+    const b = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const e of s.entities) for (const [x, y0] of e.points) {
+      const y = y0 * i.scale[1], X = i.at[0] + c * x - sn * y, Y = i.at[1] + sn * x + c * y;
+      b[0] = Math.min(b[0], X); b[1] = Math.min(b[1], Y); b[2] = Math.max(b[2], X); b[3] = Math.max(b[3], Y);
+    }
+    return b;
+  };
+  const footprint = (M, tree, it, top = Infinity) => {
+    const m = gather(tree, M.geos, it.def, it.t, false);
+    const b = [Infinity, Infinity, -Infinity, -Infinity];
+    for (let q = 0; q < m.pts.length; q += 3) {
+      if (m.pts[q + 2] > top) continue;
+      b[0] = Math.min(b[0], m.pts[q]); b[1] = Math.min(b[1], m.pts[q + 1]); b[2] = Math.max(b[2], m.pts[q]); b[3] = Math.max(b[3], m.pts[q + 1]);
+    }
+    return b;
+  };
+  const covers = (M, r, opts = {}, tol = 2.5) => {
+    const tree = M.tree();
+    const items = new Map(findItems(tree, opts).items.map((i) => [i.id, i]));
+    const bad = [];
+    for (const i of r.instances) {
+      const want = footprint(M, tree, items.get(i.id)), got = placed(r, i);
+      if (want.some((v, k) => Math.abs(v - got[k]) > tol)) bad.push(`${i.symbol} #${i.id}: ${got.map(Math.round)} != ${want.map(Math.round)}`);
+    }
+    return bad;
+  };
+  const area = (p) => Math.abs(p.reduce((s, q, i) => s + q[0] * p[(i + 1) % p.length][1] - p[(i + 1) % p.length][0] * q[1], 0) / 2);
+
+  check('1.9 names that say nothing: empty, Component#25, Circle030, a material name, a hash; "Ghế xoay" and "Tủ hồ sơ" say something',
+    ['', 'Component#25', 'Circle030', 'Group', 'LOGO', '3f2a9c11b7', 'Box_012', '黑金属'].every((n) => junkName(n, { materials: new Set(['logo', '黑金属']), tags: new Set() }))
+    && ['Ghế xoay', 'Tủ hồ sơ', 'Desk 1400', 'Sofa'].every((n) => !junkName(n, { materials: new Set(), tags: new Set() })));
+
+  // --- a model as other people build it: no tags, no names, chairs made of groups named after materials
+  const M = new FakeModel();
+  M.materials = ['黑金属', '黑塑料', 'LOGO'];
+  M.tags = ['预设图层'];
+  const ch = chair(M);
+  const top = M.def('', { solids: [{ box: [0, 0, 720, 1400, 700, 30] }] });
+  const leg = M.def('Component#25', { group: false, solids: [{ box: [0, 0, 0, 50, 50, 720] }] });
+  const screen = M.def('', { solids: [{ box: [0, 680, 750, 1400, 20, 700] }] });
+  const desk = M.def('', { kids: [M.kid(top), M.kid(leg, { at: [20, 20, 0] }), M.kid(leg, { at: [1330, 20, 0] }), M.kid(leg, { at: [20, 630, 0] }), M.kid(leg, { at: [1330, 630, 0] }), M.kid(screen)] });
+  const cab = M.def('Tủ hồ sơ', { group: false, solids: [{ box: [0, 0, 0, 900, 450, 2000] }] });
+  const slat = M.def('', { solids: [{ box: [0, 0, 0, 30, 100, 2400] }] });
+  const slats = M.def('', { kids: Array.from({ length: 180 }, (_, i) => M.kid(slat, { at: [i * 50, 0, 0] })) });
+  const again = M.def('', { kids: [M.kid(chair(M), { rot: 37, at: [5000, 3000, 0] })] }); // the same chair, another definition
+  const mirrored = M.def('', { kids: [M.kid(chair(M), { rot: 200, mirror: true, at: [6000, 3000, 0] })] });
+  const lamp = M.def('', { solids: [{ box: [0, 0, 2600, 600, 600, 100] }] });
+  const slab = M.def('', { solids: [{ box: [0, 0, -200, 12000, 12000, 200] }] });
+  const office = M.def('', { kids: [
+    ...Array.from({ length: 19 }, (_, i) => M.kid(ch, { at: [1000 + (i % 10) * 700, 1000 + Math.floor(i / 10) * 1500, 0], rot: i * 20, mirror: i === 3 })),
+    M.kid(desk, { at: [700, 5000, 0], rot: 90 }), M.kid(desk, { at: [3000, 5000, 0] }),
+    M.kid(cab, { at: [8000, 0, 0] }), M.kid(cab, { at: [8000, 2000, 0], rot: 180 }),
+    M.kid(slats, { at: [0, 8000, 0] }), M.kid(again), M.kid(mirrored),
+    M.kid(lamp, { at: [2000, 2000, 0] }), M.kid(slab), M.kid(cab, { at: [0, 0, 0], hid: true }),
+  ] });
+  M.roots = [M.kid(office)];
+  let p = await planSymbols(M.tree(), M.fetch, {});
+  const chairs = p.symbols.find((s) => s.count === 21);
+  check('1.9 a chair of four groups named after materials is one piece: 19 chairs, one symbol; two more with the same shape in other definitions (turned, mirrored) join it',
+    !!chairs && p.symbols.length === 4 && p.instances.length === 26, names(p));
+  check('1.9 every insert, drawn from its symbol with its point, rotation and mirror, lies on the piece in the model', covers(M, p).length === 0, covers(M, p).slice(0, 4).join(' | '));
+  check('1.9 a mirrored piece is an insert with scale [1, -1]', p.instances.filter((i) => i.scale[1] === -1).length === 2 && p.instances.filter((i) => i.mirror).length === 2);
+  const deskS = p.symbols.find((s) => s.count === 2 && s.size[0] === 1400);
+  check('1.9 a desk with four legs of one component and a tall screen is one piece; the screen is cut at 1200 on the cut layer, the legs under the top are not drawn',
+    !!deskS && deskS.cut_at === 1200 && deskS.cuts === 1 && deskS.lines === 0 && deskS.entities.filter((e) => e.layer === 'A-FURN-CUT').length === 1, JSON.stringify(deskS && [deskS.cut_at, deskS.cuts, deskS.lines]));
+  const cabS = p.symbols.find((s) => s.name === 'TU_HO_SO');
+  check('1.9 a named component keeps its name (ASCII for the block); a tall cabinet is its cut outline, drawn once, on the joinery layer',
+    !!cabS && cabS.count === 2 && cabS.entities.length === 1 && cabS.entities[0].layer === 'A-FURN-CUT' && cabS.layer === 'A-FLOR-CASE', JSON.stringify(cabS && cabS.entities.map((e) => e.layer)));
+  const slatS = p.symbols.find((s) => s.size[0] > 8000);
+  check('1.9 a screen of 180 slats, 9 m long, is one piece with one outline, not 180 pieces or 720 lines', !!slatS && slatS.count === 1 && slatS.outlines === 1 && slatS.cuts === 0 && slatS.points < 40 && /one outline/.test(slatS.notes.join(' ')), JSON.stringify(slatS && [slatS.outlines, slatS.cuts, slatS.points, slatS.notes]));
+  check('1.9 the ceiling light, the floor slab and the hidden cabinet are passed over, and said so',
+    p.skipped.above === 1 && p.skipped.large.length === 1 && p.skipped.hidden === 1 && p.holders[0].why === 'large', JSON.stringify(p.skipped));
+  check('1.9 pieces without a name or a tag are listed for the user to name', p.unnamed.length === 3 && p.unnamed.every((u) => u.ids.length && u.size.length === 3), JSON.stringify(p.unnamed.map((u) => u.symbol)));
+  check('1.9 only the meshes of one piece per symbol and of the shapes compared are read', new Set(M.fetched).size === M.fetched.length && M.fetched.length <= M.defs.length - 3, `${M.fetched.length}/${M.defs.length}`);
+
+  // --- shapes
+  const S2 = new FakeModel();
+  const ell = S2.def('L desk', { group: false, solids: [{ box: [0, 0, 0, 1600, 700, 750] }, { box: [0, 700, 0, 700, 900, 750] }] });
+  const frame = S2.def('Frame', { group: false, solids: [{ box: [0, 0, 0, 1000, 100, 400] }, { box: [0, 900, 0, 1000, 100, 400] }, { box: [0, 100, 0, 100, 800, 400] }, { box: [900, 100, 0, 100, 800, 400] }] });
+  const round = S2.def('Round table', { group: false, solids: [{ cyl: [0, 0, 700, 600, 30, 48] }, { cyl: [0, 0, 0, 40, 700, 12] }] });
+  const stool = S2.def('Stool', { group: false, solids: [{ cyl: [0, 0, 0, 180, 450, 24] }] });
+  const set = S2.def('', { kids: [S2.kid(round), S2.kid(stool, { at: [500, 0, 0] })] });
+  S2.roots = [S2.kid(ell, { at: [0, 0, 0], rot: 30 }), S2.kid(frame, { at: [4000, 0, 0] }), S2.kid(set, { at: [8000, 0, 0] }), S2.kid(ell, { at: [0, 4000, 0], scale: 1.5 }), S2.kid(ell, { at: [5000, 4000, 0], t: [1, 0, 0, 0, 0, 1, 0, -1, 0, 5000, 4000, 1600] })];
+  p = await planSymbols(S2.tree(), S2.fetch, {});
+  const ellS = p.symbols.find((s) => s.name === 'L_DESK');
+  check('1.9 an L-shaped desk has its real outline: six corners and 1.75 m2, not the 2.56 m2 of its bounding box',
+    !!ellS && ellS.outlines === 1 && ellS.entities[0].points.length === 6 && Math.abs(area(ellS.entities[0].points) - 1.75e6) < 2000, JSON.stringify(ellS && ellS.entities[0].points));
+  const frS = p.symbols.find((s) => s.name === 'FRAME');
+  check('1.9 a frame has two outlines: the outside and the hole', !!frS && frS.outlines === 2 && Math.abs(area(frS.entities[0].points) - 1e6) < 2000 && Math.abs(area(frS.entities[1].points) - 0.64e6) < 2000, JSON.stringify(frS && frS.entities.map((e) => e.points.length)));
+  const setS = p.symbols.find((s) => s.size[0] === 1280 && s.size[2] === 730); // the stool reaches 80 mm past the table
+  check('1.9 a stool half under a round table is one piece: the outline follows the 48-sided table and the part of the stool that shows, the table edge over the stool is a line, nothing of the hidden part is drawn',
+    !!setS && setS.outlines === 1 && setS.entities[0].points.length >= 46 && setS.lines === 1 && setS.entities.every((e) => e.points.every((q) => Math.hypot(q[0] + 40, q[1]) >= 599)), JSON.stringify(setS && [setS.outlines, setS.lines, setS.entities[0].points.length]));
+  check('1.9 the same component scaled by 1.5 is another symbol, 1.5 times the size; a tilted one is drawn as it lies and marked',
+    p.symbols.some((s) => s.name.startsWith('L_DESK') && s.size[0] === 2400 && s.size[1] === 2400) && p.instances.filter((i) => i.tilted).length === 1 && p.symbols.some((s) => s.size[2] === 1600), names(p));
+  check('1.9 shapes: every insert lies on its piece', covers(S2, p).length === 0, covers(S2, p).slice(0, 3).join(' | '));
+
+  // --- how deep a piece is
+  const D = new FakeModel();
+  const c1 = chair(D);
+  const row = D.def('', { kids: [0, 1, 2, 3].map((i) => D.kid(c1, { at: [i * 650, 0, 0] })) }); // four chairs side by side, 2550 long
+  const ped = D.def('', { solids: [{ box: [0, 0, 0, 400, 550, 680] }] });
+  const d2 = D.def('', { kids: [D.kid(D.def('', { solids: [{ box: [0, 0, 700, 1600, 700, 30] }] })), D.kid(ped, { at: [0, 50, 0] }), D.kid(ped, { at: [1200, 50, 0] })] });
+  const wc = D.def('', { solids: [{ box: [0, 0, 0, 380, 650, 400] }] });
+  const basin = D.def('', { solids: [{ box: [0, 0, 700, 500, 450, 150] }] });
+  const walls = D.def('', { solids: [{ box: [0, 0, 0, 2000, 100, 2700] }, { box: [0, 0, 0, 100, 1800, 2700] }] });
+  const wcRoom = D.def('', { kids: [D.kid(walls), D.kid(wc, { at: [300, 300, 0] }), D.kid(basin, { at: [1200, 200, 0] })] });
+  const tagged = D.def('', { kids: [D.kid(c1), D.kid(c1, { at: [5000, 0, 0] })] });
+  const wall = D.def('', { solids: [{ box: [0, 0, 0, 3000, 200, 2700] }] });
+  D.roots = [D.kid(row), D.kid(d2, { at: [0, 3000, 0] }), D.kid(wcRoom, { at: [5000, 3000, 0] }), D.kid(tagged, { at: [0, 8000, 0], tag: 'FN-07 Ghế băng' }), D.kid(wall, { at: [0, -3000, 0], name: 'Tường ngăn' }), D.kid(wall, { at: [0, -4000, 0], tag: 'WL-01 Paint' })];
+  p = await planSymbols(D.tree(), D.fetch, {});
+  const count = (f) => p.instances.filter(f).length;
+  check('1.9 four chairs side by side in one unnamed group are four pieces', p.symbols.find((s) => s.size[0] === 600 && s.size[2] === 900)?.count === 4, names(p));
+  check('1.9 a desk on two equal pedestals stays one piece (the top lies over them)', p.symbols.some((s) => s.size[0] === 1600 && s.count === 1), names(p));
+  check('1.9 a small room is opened: the toilet and the basin are pieces, the walls are not one piece with them', count((i) => i.size[0] === 380) === 1 && count((i) => i.size[0] === 500) === 1 && p.holders.some((h) => h.why === 'room'), names(p));
+  check('1.9 an item tag makes its group one piece whatever it holds, and gives the layer; walls by name or by tag are passed over',
+    p.instances.find((i) => i.tag === 'FN-07 Ghế băng')?.layer === 'A-FURN' && count((i) => i.tag === 'FN-07 Ghế băng') === 1 && p.skipped.excluded_name === 1 && p.skipped.architecture === 1, JSON.stringify(p.skipped));
+  const byDepth = await planSymbols(D.tree(), D.fetch, { depth: 0 });
+  const named = await planSymbols(D.tree(), D.fetch, { names: ['tuong'] });
+  const given = await planSymbols(D.tree([D.roots[0]]), D.fetch, { items: 'as_given' });
+  check('1.9 depth (walls still passed over), names and as_given put the level of a piece in the hands of the user', byDepth.instances.length === 4 && named.instances.length === 1 && given.instances.length === 1 && given.symbols[0].size[0] === 2550,
+    JSON.stringify([byDepth.instances.length, named.instances.length, given.instances.length]));
+  const few = await planSymbols(D.tree([D.roots[0]]), D.fetch, { max_faces: 10 });
+  check('1.9 beyond max_faces a piece is drawn as its rectangle, and the symbol says so', few.symbols.length === 1 && few.symbols[0].entities.length === 1 && /max_faces/.test(few.symbols[0].notes.join(' ')), JSON.stringify(few.symbols[0]?.notes));
+
+  // --- DXF
+  p = await planSymbols(M.tree(), M.fetch, {});
+  const dxf = toDxf(p);
+  const tagsOf = (name) => dxf.split('\r\n').filter((l, i, a) => l === name && a[i - 1] === '0').length;
+  check('1.9 DXF: one BLOCK per symbol and one INSERT per piece, ASCII only, block names of 31 characters at most, mirrored inserts with y scale -1',
+    tagsOf('BLOCK') === p.symbols.length && tagsOf('INSERT') === p.instances.length && /^[\x00-\x7f]*$/.test(dxf) && p.symbols.every((s) => s.name.length <= 31 && /^[A-Z0-9_$-]+$/.test(s.name))
+    && dxf.split('\r\n42\r\n-1\r\n').length - 1 === 2 && dxf.endsWith('0\r\nEOF\r\n'), `${tagsOf('BLOCK')} ${tagsOf('INSERT')}`);
+
+  // --- cases from the review of 1.9.0
+  {
+    // review of 1.9.0
+    const area = (pts) => Math.abs(pts.reduce((sum, pt, i) => { const nx = pts[(i + 1) % pts.length]; return sum + pt[0] * nx[1] - nx[0] * pt[1]; }, 0) / 2);
+    let R = new FakeModel();
+    const disc = R.def('Round table', { group: false, solids: [{ cyl: [0, 0, 0, 500, 750, 200] }] });
+    R.roots = [R.kid(disc, { at: [1000, 1000, 0] })];
+    let q = await planSymbols(R.tree(), R.fetch, { cut: false });
+    const o = q.symbols[0]?.entities[0];
+    check('1.9 review: a round table of 200 sides keeps its round outline', q.symbols.length === 1 && o.closed && o.points.length >= 24 && Math.abs(area(o.points) - Math.PI * 250000) < 0.02 * Math.PI * 250000, JSON.stringify([o?.points.length, o && area(o.points)]));
+
+    R = new FakeModel();
+    const ch = chair(R);
+    const inner = R.def('', { kids: [R.kid(ch, { at: [500, 0, 0], rot: 90 })] });
+    const outer = R.def('', { kids: [R.kid(inner, { at: [3000, 2000, 0], rot: 90 }), R.kid(ch, { at: [0, 0, 0] })] });
+    R.roots = [R.kid(outer, { at: [10000, 0, 0] })];
+    const target = R.defs[inner].kids[0].id;
+    const sc = scopeTree(R.tree(), [target, 999999]);
+    q = await planSymbols(sc.tree, R.fetch, { items: 'as_given' });
+    // 500,0 turned 90 degrees -> 0,500; + 3000,2000 + 10000,0
+    check('1.9 review: an entity inside two groups, asked for by id, is placed where it stands in the model', sc.missing.join() === '999999' && q.instances.length === 1 && Math.hypot(q.instances[0].at[0] - 13000, q.instances[0].at[1] - 2500) < 1 && q.instances[0].rotation === 180, JSON.stringify(q.instances));
+
+    R = new FakeModel();
+    const side = (x) => R.def('', { solids: [{ box: [0, 0, 0, 1200, 400, 800] }, { box: [x, 150, 800, 100, 100, 40] }] });
+    R.roots = [R.kid(side(100), { at: [0, 0, 0] }), R.kid(side(500), { at: [3000, 0, 0] }), R.kid(side(100), { at: [6000, 0, 0], rot: 90 })];
+    q = await planSymbols(R.tree(), R.fetch, {});
+    check('1.9 review: a sideboard whose knob sits elsewhere is another symbol; the true copy, turned, shares one', q.symbols.length === 2 && q.symbols[0].count === 2 && q.symbols[1].count === 1, JSON.stringify(q.symbols.map((s) => s.count)));
+
+    R = new FakeModel();
+    const c2 = chair(R);
+    const mixed = R.def('', { solids: [{ box: [0, 0, 0, 1200, 600, 750] }], kids: [R.kid(c2, { at: [-1500, 300, 0] }), R.kid(c2, { at: [2700, 300, 0] })] });
+    const shell = R.def('', { solids: [{ box: [0, 0, 0, 9000, 9000, 20] }], kids: [R.kid(c2, { at: [1000, 1000, 0] }), R.kid(c2, { at: [5000, 5000, 0] })] });
+    R.roots = [R.kid(mixed), R.kid(shell, { at: [20000, 0, 0] })];
+    let f = findItems(R.tree(), {});
+    q = await planSymbols(R.tree(), R.fetch, {});
+    const loose = q.instances.find((i) => i.found_by === 'loose');
+    check('1.9 review: faces drawn straight into an opened group are a piece of their own (a table next to two chairs), or are counted (a floor)',
+      f.items.length === 5 && f.items.filter((i) => i.kind === 'loose').length === 1 && f.skipped.loose_faces === 6 && !!loose && loose.size[0] === 1200 && loose.size[1] === 600 && Math.hypot(loose.at[0] - 600, loose.at[1] - 300) < 1,
+      JSON.stringify([f.items.map((i) => i.kind), f.skipped.loose_faces, loose]));
+
+    R = new FakeModel();
+    const bx = (name, w, d, h, group = false) => R.def(name, { group, solids: [{ box: [0, 0, 0, w, d, h] }] });
+    R.roots = [R.kid(bx('Floor lamp', 300, 300, 1600), { at: [0, 0, 0] }), R.kid(bx('Outdoor chair', 600, 600, 800), { at: [2000, 0, 0] }), R.kid(bx('Wall cabinet', 800, 350, 700), { at: [4000, 0, 900] }),
+      R.kid(bx('Tủ đầu giường', 500, 400, 500), { at: [6000, 0, 0] }), R.kid(bx('Wall 200', 4000, 200, 2700), { at: [0, 3000, 0] }), R.kid(bx('Sàn gỗ', 5000, 4000, 15), { at: [0, 5000, 0] }),
+      R.kid(bx('Stool', 400, 400, 450), { at: [8000, 0, 0] })];
+    f = findItems(R.tree(), { exclude_names: ['stool'] });
+    check('1.9 review: "Floor lamp", "Outdoor chair" and "Wall cabinet" are furniture; a wall and a floor by name and shape are passed over and listed, so is a name the user gives',
+      f.items.map((i) => i.name).join() === 'Floor lamp,Outdoor chair,Wall cabinet,Tủ đầu giường' && f.skipped.excluded_name === 3 && f.skipped.excluded.map((e) => e.name).join() === 'Wall 200,Sàn gỗ,Stool', JSON.stringify([f.items.map((i) => i.name), f.skipped]));
+
+    R = new FakeModel();
+    const carcass = R.def('', { solids: [{ box: [0, 20, 0, 1600, 580, 2200] }] });
+    const door = R.def('', { solids: [{ box: [0, 0, 0, 800, 20, 2200] }] });
+    const wardrobe = R.def('', { kids: [R.kid(carcass), R.kid(door), R.kid(door, { at: [800, 0, 0] })] });
+    const seatDef = R.def('', { solids: [{ box: [0, 0, 0, 800, 900, 800] }] });
+    const sofa = R.def('', { kids: [0, 1, 2].map((i) => R.kid(seatDef, { at: [i * 800, 0, 0] })) });
+    const table = R.def('', { solids: [{ box: [0, 0, 720, 1600, 900, 30] }, { box: [700, 350, 0, 200, 200, 720] }] });
+    const c3 = chair(R);
+    const dining = R.def('', { kids: [R.kid(table), ...[300, 800, 1300].flatMap((x) => [R.kid(c3, { at: [x, -400, 0] }), R.kid(c3, { at: [x, 1300, 0], rot: 180 })])] });
+    R.roots = [R.kid(wardrobe), R.kid(sofa, { at: [4000, 0, 0] }), R.kid(dining, { at: [9000, 0, 0] })];
+    f = findItems(R.tree(), {});
+    check('1.9 review: a wardrobe with two equal doors is one piece, a sofa of three equal seats is one piece, a dining table with six chairs is seven',
+      f.items.length === 9 && f.items[0].size.join() === '1600,600,2200' && f.items[1].size.join() === '2400,900,800' && f.items.filter((i) => i.size[0] === 1600 && i.size[2] === 750).length === 1, JSON.stringify(f.items.map((i) => i.size)));
+
+    R = new FakeModel();
+    R.materials = ['Oak']; R.tags = ['Sofa'];
+    R.roots = [R.kid(bx('', 2000, 900, 800, true), { name: 'Sofa', tag: 'Sofa' }), R.kid(bx('', 1200, 600, 750, true), { name: 'Oak', at: [4000, 0, 0] })];
+    q = await planSymbols(R.tree(), R.fetch, {});
+    check('1.9 review: a piece called like its tag or like a material keeps that name', q.symbols.map((s) => s.name).sort().join() === 'OAK,SOFA' && !q.unnamed.length, JSON.stringify(q.symbols.map((s) => s.name)));
+
+    R = new FakeModel();
+    const stray = bx('Desk', 1400, 700, 750);
+    const g = R.geos[stray];
+    g.p.push(4e6, 4e6, 0, 4e6 + 10, 4e6, 0);
+    g.e.push(8, 9, 0, -1, -1);
+    R.defs[stray].ob = [0, 0, 0, 4e6 + 10, 4e6, 750]; R.defs[stray].b = undefined; delete R.defs[stray].b;
+    R.roots = [R.kid(stray, { name: 'far' })];
+    q = await planSymbols(R.tree(), R.fetch, { max_size: 1e7 });
+    check('1.9 review: a stray edge four kilometres away does not stop the run', q.symbols.length === 1 && q.symbols[0].entities.length >= 1, JSON.stringify(q.symbols.map((s) => [s.name, s.size, s.notes])));
+
+    R = new FakeModel();
+    const c4 = chair(R);
+    const a = 0.02 * Math.PI / 180;
+    R.roots = [R.kid(c4), R.kid(c4, { at: [2000, 0, 0], t: [1, 0, 0, 0, Math.cos(a), Math.sin(a), 0, -Math.sin(a), Math.cos(a), 2000, 0, 0] })];
+    q = await planSymbols(R.tree(), R.fetch, {});
+    check('1.9 review: a chair that leans by a fiftieth of a degree shares the symbol of the others', q.symbols.length === 1 && q.symbols[0].count === 2, JSON.stringify(q.symbols.map((s) => s.count)));
+
+    R = new FakeModel();
+    R.roots = [R.kid(bx('Tủ', 900, 450, 2000)), R.kid(bx('Ghế', 500, 500, 800), { at: [3000, 0, 0] })];
+    q = await planSymbols(R.tree(), R.fetch, { layers: { loose: '家具', tall: 'Nội thất', cut: '剖切' } });
+    const d = toDxf(q).split('\r\n');
+    const layerRows = d.map((l, i) => (l === 'LAYER' && d[i - 1] === '0' ? d[i + 2] : null)).filter(Boolean);
+    const insLayers = d.map((l, i) => (l === 'INSERT' && d[i - 1] === '0' ? d[i + 2] : null)).filter(Boolean);
+    check('1.9 review: DXF layers whose names have no ASCII letter get names of their own, never layer 0', new Set(layerRows).size === layerRows.length && layerRows.length === 4 && insLayers.every((l) => l !== '0' && layerRows.includes(l)) && /^[\x00-\x7f]*$/.test(d.join('')), JSON.stringify([layerRows, insLayers]));
+  }
+
+  // --- the tool, against the bridge
+  const bridgeTree = () => { const t = JSON.parse(JSON.stringify(M.tree())); t.model = 'Văn phòng'; t.faces = 0; t.defs.forEach((d, i) => { delete d.b; d.ref = 5000 + i; t.faces += d.nf; }); return t; };
+  const geoReply = (req) => ({ geo: Object.fromEntries(req.params.defs.map((ref) => [String(ref), M.geos[ref - 5000]])) });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sumcp-plan-'));
+  const dxfPath = path.join(dir, 'furniture.dxf'), jsonPath = path.join(dir, 'furniture.json');
+  behaviours.set('plan_tree', [{ reply: bridgeTree() }]);
+  r = await S.tool('plan_symbols', { list_only: true });
+  let j = JSON.parse(r.txt);
+  check('1.9 tool: list_only lists the pieces and reads no mesh', !r.isError && j.pieces === 26 && j.items.length === 26 && !received.some((q) => q.cmd === 'plan_geometry') && received[received.length - 1].cmd === 'plan_tree' && j.model === 'Văn phòng', r.txt.slice(0, 200));
+  received.length = 0;
+  behaviours.set('plan_tree', [{ reply: bridgeTree() }]);
+  behaviours.set('plan_geometry', Array.from({ length: 40 }, () => ({ reply: geoReply })));
+  r = await S.tool('plan_symbols', { dxf_path: dxfPath, json_path: jsonPath });
+  j = JSON.parse(r.txt);
+  const saved = fs.existsSync(jsonPath) ? JSON.parse(fs.readFileSync(jsonPath, 'utf8')) : {};
+  check('1.9 tool: the summary by symbol, the DXF and the JSON files; the bridge is only asked to read (plan_tree, plan_geometry by definition number)',
+    !r.isError && j.pieces === 26 && j.symbols_count === 4 && j.by_layer['A-FURN'] === 23 && j.files.dxf === dxfPath && fs.readFileSync(dxfPath, 'latin1') === toDxf(p)
+    && saved.instances?.length === 26 && saved.symbols?.every((s) => s.entities.every((e) => e.type === 'polyline' && Array.isArray(e.points)))
+    && received.every((q) => ['plan_tree', 'plan_geometry'].includes(q.cmd)) && received.filter((q) => q.cmd === 'plan_geometry').every((q) => q.params.defs.every((x) => x >= 5000)), r.txt.slice(0, 300));
+  r = await S.tool('plan_symbols', { dxf_path: dxfPath });
+  const rel = await S.tool('plan_symbols', { json_path: 'furniture.json' });
+  check('1.9 tool: an existing file is not replaced without overwrite, a relative path is refused, and SketchUp is not asked', r.isError && /already exists/.test(r.txt) && rel.isError && /absolute/.test(rel.txt) && received.filter((q) => q.cmd === 'plan_tree').length === 1, r.txt);
+  const one = M.defs[office].kids[1];
+  const scopedTree = bridgeTree();
+  scopedTree.scope = [one.id];
+  received.length = 0;
+  behaviours.set('plan_tree', [{ reply: scopedTree }]);
+  r = await S.tool('plan_symbols', { entity_ids: [one.id], items: 'as_given' });
+  j = JSON.parse(r.txt);
+  check('1.9 tool: entity_ids of a chair inside the office group gives that one chair, where it stands in the model', !r.isError && j.pieces === 1 && Math.hypot(j.instances[0].at[0] - one.t[9], j.instances[0].at[1] - one.t[10]) < 60 && j.instances[0].id === one.id, r.txt.slice(0, 300));
+  const gone = bridgeTree();
+  gone.scope = [424242];
+  behaviours.set('plan_tree', [{ reply: gone }]);
+  r = await S.tool('plan_symbols', { entity_ids: [424242] });
+  received.length = 0;
+  const both = await S.tool('plan_symbols', { entity_ids: [one.id], selection: true });
+  const same = await S.tool('plan_symbols', { dxf_path: path.join(dir, 'x.dxf'), json_path: path.join(dir, 'X.DXF') });
+  check('1.9 tool: an id that is not in the model, entity_ids together with selection, and one file for both outputs are refused', r.isError && /424242/.test(r.txt) && both.isError && /not both/.test(both.txt) && same.isError && /same file/.test(same.txt) && received.length === 0, [r.txt, both.txt, same.txt].join(' | ').slice(0, 300));
+  behaviours.set('plan_tree', [{ reply: { echo: {} } }]);
+  r = await S.tool('plan_symbols', {});
+  check('1.9 tool: an older bridge is told to be updated', r.isError && /install_sketchup_bridge/.test(r.txt), r.txt);
+  behaviours.delete('plan_geometry');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 
 // 4: closed port -> cannot-connect message (no "may have already run" warning)
 const closed = net.createServer();

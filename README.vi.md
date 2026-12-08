@@ -10,13 +10,13 @@ Phiên bản 1.8.0 (menu, thông báo và mô tả công cụ bằng tiếng Anh
 
 ## Tính năng
 
-37 công cụ, đơn vị chiều dài là mm (diện tích m², thể tích m³, góc theo độ, trục Z hướng lên):
+38 công cụ, đơn vị chiều dài là mm (diện tích m², thể tích m³, góc theo độ, trục Z hướng lên):
 
 | Nhóm | Công cụ |
 |---|---|
 | Đọc & thống kê | `ping`, `model_info`, `list_tags`, `list_components`, `list_materials`, `selection_info`, `quantity_takeoff`, `interior_takeoff`, `check_model`, `check_design` |
 | Dựng hình & chỉnh sửa | `create_box`, `create_shape` (đa giác + pushpull), `create_lines`, `insert_component`, `insert_furniture`, `furnish_room`, `transform_entities`, `set_material`, `set_tag`, `setup_tags`, `make_group`, `create_room`, `purge_unused`, `delete_entities`, `select_entities`, `undo` |
-| Góc nhìn, ảnh & file | `set_view`, `create_scenes`, `screenshot`, `export_png`, `export_file`, `export_for_render`, `save_model`, `open_model`, `new_model` |
+| Góc nhìn, ảnh & file | `set_view`, `create_scenes`, `screenshot`, `export_png`, `export_file`, `export_for_render`, `plan_symbols`, `save_model`, `open_model`, `new_model` |
 | Chạy Ruby | `run_ruby` |
 | Cài đặt | `install_sketchup_bridge` |
 
@@ -29,6 +29,7 @@ Phiên bản 1.8.0 (menu, thông báo và mô tả công cụ bằng tiếng Anh
 - **Bố trí nội thất cả phòng trong một bước** (`furnish_room`), dành cho người không chuyên: nói đó là phòng gì (khách, ăn, bếp, ngủ, ngủ master, tắm, làm việc), cho 4 góc phòng, vị trí cửa đi và cửa sổ; đồ đạc được chọn, định kích thước và đặt theo quy tắc bố trí — đầu giường tựa tường không có cửa nếu có tường phù hợp, sofa đối diện TV, chừa 1 m trước mỗi cửa, không đặt đồ cao trước cửa sổ, rèm ở cửa sổ. Công cụ đưa ra phương án kèm các giả định trước, bạn đồng ý rồi mới dựng. Có 5 phong cách màu: hiện đại ấm, Bắc Âu, Japandi, sang trọng tông tối, Đông Dương.
 - **Nội thất chi tiết** (`insert_furniture`, 23 món): giường, tab đầu giường, tủ áo, bàn ghế ăn, tủ bếp có chậu rửa, bếp và tủ lạnh, đảo bếp, kệ TV, thảm, đèn, bồn cầu, tủ lavabo, buồng tắm, bàn làm việc, rèm, tranh; và từ bản 1.5: sofa tay vuông có nệm và gối, ghế xoay vỏ cong, bàn trà kính tròn, cây ficus trong chậu và gối tựa, dựng bằng lưới mềm theo kích thước bạn cho, mỗi món là một vật thể có tag.
 - **Xuất để render** (`export_for_render`): file OBJ kèm texture (giữ cả vật liệu mà mặt kế thừa từ group), camera của các scene và các đèn (tag LT) dạng JSON, cùng một script dựng cảnh trong Blender với Cycles.
+- **Đồ nội thất thành ký hiệu mặt bằng 2D** (`plan_symbols`): các món đồ trong mô hình thành block CAD, mỗi loại món một ký hiệu và mỗi món một lần chèn (điểm chèn, góc xoay, có lật hay không), ghi ra DXF hoặc JSON cho [AutoCAD MCP](https://github.com/2ez4gcx/autocad-mcp). Mỗi ký hiệu là hình chiếu bằng thật: đường bao (không phải hình chữ nhật bao), các cạnh nhìn thấy từ trên xuống, và nét cắt của món cao hơn cao độ cắt mặt bằng. Lệnh chỉ đọc mô hình và không cần tag hay tên, nên dùng được cả với mô hình do người khác dựng: một chiếc ghế gồm nhiều group đặt tên theo vật liệu vẫn là một món, các bản sao đã tách thành definition riêng vẫn chung một ký hiệu kể cả khi bị xoay hoặc lật, và những món chưa có tên được liệt kê để bạn đặt tên.
 - **Kiểm tra thiết kế** (`check_design`): chiều cao thông thủy từng phòng và dưới chỗ hạ trần, kích thước tổng của cửa, đồ đạc lấn vào tường, lối đi hẹp, đồ chắn vùng mở cửa (bỏ qua cửa lùa) và tam giác bếp. Các ngưỡng là giá trị tham khảo chung, không phải kiểm tra theo quy chuẩn: hãy đặt theo quy định của dự án.
 - **Bóc khối lượng theo tag hoặc vật liệu**: cả mô hình hoặc chỉ phần đang chọn; tổng diện tích mặt, số mặt, chiều dài cạnh, thể tích khối đặc, số lượng component. Lưu ý `face_area_m2` là tổng MỌI mặt (khối đặc gồm mặt trên, dưới, cạnh), không phải diện tích sàn.
 - **Chụp ảnh giữ nguyên góc nhìn**: Claude xem ảnh viewport trực tiếp; nếu chụp ở góc khác (iso, top, front...), camera chỉ đổi tạm và được trả lại góc nhìn của bạn sau khi chụp.

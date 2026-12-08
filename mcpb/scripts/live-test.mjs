@@ -614,6 +614,55 @@ walk = lambda { |ents| ents.each { |e| n += 1 if e.is_a?(Sketchup::Edge) && e.fa
 Sketchup.active_model.entities.grep(Sketchup::Group).select { |g| g.layer.name.start_with?('FN-5') || g.name == 'T bedroom' }.each { |g| walk.call(g.entities) }
 puts n.to_json`);
   check('1.8 the new furniture leaves no loose edges', loose18 === 0, String(loose18));
+  // ---- 1.9 plan_symbols: pieces without tags or useful names, read as blocks and inserts; the model is not changed
+  const p19 = await rubyJson(`m = Sketchup.active_model
+m.start_operation('T plan', true)
+root = m.entities.add_group
+root.name = 'T plan'
+box = lambda do |ents, x, y, z, w, d, h|
+  g = ents.add_group
+  f = g.entities.add_face([x.mm, y.mm, z.mm], [(x + w).mm, y.mm, z.mm], [(x + w).mm, (y + d).mm, z.mm], [x.mm, (y + d).mm, z.mm])
+  f.reverse! if f.normal.z < 0
+  f.pushpull(h.mm)
+  g
+end
+chair = root.entities.add_group
+box.call(chair.entities, -240, -240, 420, 480, 480, 60).name = 'Fabric grey'
+box.call(chair.entities, -240, 200, 480, 480, 40, 420).name = 'Plastic black'
+box.call(chair.entities, -200, -200, 0, 60, 60, 420).name = 'Metal'
+at = lambda { |x, y, deg| Geom::Transformation.new([x.mm, y.mm, 0]) * Geom::Transformation.rotation(ORIGIN, Z_AXIS, deg.degrees) }
+pieces = [chair]
+pieces << root.entities.add_instance(chair.definition, at.call(1500, 0, 30))
+pieces << root.entities.add_instance(chair.definition, at.call(3000, 0, 90) * Geom::Transformation.scaling(ORIGIN, 1, -1, 1))
+single = root.entities.add_instance(chair.definition, at.call(4500, 0, 200))
+single.make_unique
+pieces << single
+cab = m.definitions.add('T Cabinet')
+tmp = box.call(cab.entities, 0, 0, 0, 900, 450, 2000)
+tmp.explode
+pieces << root.entities.add_instance(cab, at.call(0, 3000, 0))
+pieces << root.entities.add_instance(cab, at.call(3000, 3000, 180))
+m.commit_operation
+puts({ 'root' => root.entityID, 'defs' => m.definitions.size, 'count' => root.entities.size,
+  'pieces' => pieces.map { |e| b = e.bounds; { 'id' => e.entityID, 'c' => [b.center.x.to_mm, b.center.y.to_mm], 's' => [b.width.to_mm, b.height.to_mm] } } }.to_json)`);
+  const list19 = await must('plan_symbols', { entity_ids: [p19.root], list_only: true });
+  check('1.9 plan_symbols list_only: 4 chairs made of three unnamed-by-use groups and 2 cabinets are 6 pieces', list19.pieces === 6, JSON.stringify(list19).slice(0, 400));
+  const dxf19 = path.join(OUT, 'plan19.dxf'), json19 = path.join(OUT, 'plan19.json');
+  const sym19 = await must('plan_symbols', { entity_ids: [p19.root], dxf_path: dxf19, json_path: json19, overwrite: true });
+  const full19 = JSON.parse(fs.readFileSync(json19, 'utf8'));
+  const chair19 = sym19.symbols.find((x) => x.count === 4), cab19 = sym19.symbols.find((x) => x.name === 'T_CABINET');
+  check('1.9 plan_symbols: one chair symbol for the 4 chairs (one of them a separate definition, one mirrored), one for the 2 cabinets, cut at 1200',
+    sym19.symbols_count === 2 && !!chair19 && !!cab19 && cab19.count === 2 && cab19.cut_at === 1200 && cab19.cuts === 1
+    && full19.instances.filter((i) => i.scale[1] === -1).length === 1, JSON.stringify(sym19.symbols.map((x) => [x.name, x.count, x.size, x.cuts])));
+  const off19 = full19.instances.map((i) => { const w = p19.pieces.find((x) => x.id === i.id); return w ? Math.hypot(i.at[0] - w.c[0], i.at[1] - w.c[1]) : 999; });
+  check('1.9 plan_symbols: every insert point is the centre of its piece in the model (within 1 mm), sizes 480 x 480 and 900 x 450',
+    off19.length === 6 && off19.every((d) => d < 1) && chair19.size[0] === 480 && chair19.size[1] === 480 && cab19.size[0] === 900 && cab19.size[1] === 450, JSON.stringify(off19));
+  const text19 = fs.readFileSync(dxf19, 'latin1').split('\r\n');
+  check('1.9 plan_symbols: the DXF holds 2 blocks and 6 inserts', text19.filter((l, i) => l === 'BLOCK' && text19[i - 1] === '0').length === 2 && text19.filter((l, i) => l === 'INSERT' && text19[i - 1] === '0').length === 6);
+  const after19 = await rubyJson(`m = Sketchup.active_model
+root = m.find_entity_by_id(${p19.root})
+puts({ 'defs' => m.definitions.size, 'count' => root.entities.size }.to_json)`);
+  check('1.9 plan_symbols: nothing was added to the model', after19.defs === p19.defs && after19.count === p19.count, JSON.stringify([after19, p19.defs, p19.count]));
   const q25 = (await must('interior_takeoff', { rules: 'vn' })).rows.find((x) => x.tag === 'WL-22 T quarter') || {};
   check('1.6.1 rules=vn: an opening of exactly 0.25 m2 is deducted (5.400 - 0.250 = 5.150)', near(q25.quantity, 5.15, 0.001) && near(q25.deducted_m2, 0.25, 0.001) && !q25.not_deducted_m2, JSON.stringify(q25));
 } catch (e) {

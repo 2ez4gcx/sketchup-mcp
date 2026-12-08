@@ -117,3 +117,10 @@ BỐ TRÍ NỘI THẤT KHI KHÔNG PHẢI NHÀ THIẾT KẾ (1.8)
   - Tủ áo to quá: làm rộng 1,8 m và chuyển sang tường cạnh cửa.
   - Bố trí phòng tắm 2,4 x 1,8 m, rồi liệt kê các lối đi hẹp hơn 600 mm.
   - Lập danh sách đồ nội thất cả căn hộ theo từng phòng, kèm số lượng.
+
+ĐỒ NỘI THẤT THÀNH KÝ HIỆU 2D CHO MẶT BẰNG CAD (1.9)
+  - Liệt kê các món nội thất bạn tìm thấy trong mô hình này. Không sửa gì cả.
+  - Xuất đồ nội thất thành ký hiệu mặt bằng ra D:/Export/noi-that.dxf, cắt ở cao độ 1200 mm.
+  - Chỉ lấy các món trong group đang chọn, mỗi group đang chọn là một món.
+  - Những món nào chưa có tên? Chỉ cho tôi vị trí, tôi sẽ đặt tên.
+  - Với AutoCAD MCP: chèn D:/Export/noi-that.dxf vào bản vẽ thành block, không phá khối.

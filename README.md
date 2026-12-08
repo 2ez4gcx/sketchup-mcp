@@ -10,13 +10,13 @@ Current version: **1.8.0** - [download it from Releases](https://github.com/2ez4
 
 ## Features
 
-37 tools, all working in millimetres (areas in m², volumes in m³, angles in degrees, Z up):
+38 tools, all working in millimetres (areas in m², volumes in m³, angles in degrees, Z up):
 
 | Group | Tools |
 |---|---|
 | Read & statistics | `ping`, `model_info`, `list_tags`, `list_components`, `list_materials`, `selection_info`, `quantity_takeoff`, `interior_takeoff`, `check_model`, `check_design` |
 | Modelling & editing | `create_box`, `create_shape` (polygon + pushpull), `create_lines`, `insert_component`, `insert_furniture`, `furnish_room`, `transform_entities`, `set_material`, `set_tag`, `setup_tags`, `make_group`, `create_room`, `purge_unused`, `delete_entities`, `select_entities`, `undo` |
-| Views, images & files | `set_view`, `create_scenes`, `screenshot`, `export_png`, `export_file`, `export_for_render`, `save_model`, `open_model`, `new_model` |
+| Views, images & files | `set_view`, `create_scenes`, `screenshot`, `export_png`, `export_file`, `export_for_render`, `plan_symbols`, `save_model`, `open_model`, `new_model` |
 | Ruby scripting | `run_ruby` |
 | Setup | `install_sketchup_bridge` |
 
@@ -31,6 +31,7 @@ Highlights:
 - **A room furnished in one step** (`furnish_room`), for people who are not designers: say what the room is (living, dining, kitchen, bedroom, master bedroom, bathroom, study), give its corners, its door and its windows, and the furniture is chosen, sized and placed by layout rules — the bed head on a wall without a door where one fits, the sofa facing the TV, a metre kept free in front of each door, nothing tall in front of a window, curtains at the windows. It shows the plan and its assumptions first, and builds when you agree. Five styles set the colours: modern warm, Scandinavian, Japandi, dark luxury, Indochine.
 - **Detailed furniture** (`insert_furniture`, 23 pieces): beds, nightstands, wardrobes, dining tables and chairs, kitchen units with sink, hob and fridge, islands, TV units, rugs, lamps, toilets, vanities, showers, desks, curtains and wall art, and from 1.5: a track-arm sofa with cushions and pillows, a swivel lounge chair, a round glass coffee table, a ficus in a pot and scatter pillows, built from smooth meshes to the size you give, each one tagged item.
 - **Export for rendering** (`export_for_render`): an OBJ with its textures (materials that faces inherit from their group are kept), the cameras of your scenes and the light fittings (tag LT) as JSON, and a script that builds the scene in Blender with Cycles.
+- **Furniture as 2D plan symbols** (`plan_symbols`): the pieces of the model become CAD blocks, one symbol per kind of piece and one insert per piece (point, rotation, mirrored or not), written as a DXF or as JSON for [AutoCAD MCP](https://github.com/2ez4gcx/autocad-mcp). Each symbol is the real top view: the outline (not a bounding box), the edges seen from above, and the cut lines of pieces higher than the plan cut. It only reads the model and needs no tags or names, so it also works on models other people built: a chair made of groups named after materials is one piece, copies that are no longer one definition share a symbol even when turned or mirrored, and pieces without a name are listed for you to name.
 - **Design checks** (`check_design`): clear ceiling height per room and under bulkheads, overall door size, furniture clashing with walls, tight passages, furniture in a door swing zone (sliding doors skipped) and the kitchen work triangle. The limits are common reference values, not a building-code check: set them to your project's rules.
 - **Quantity takeoff by tag or material**: walks the whole model (or only the selection) and totals face area, face count, edge length, solid volume and component instance counts. Untagged or unpainted entities inherit the tag or material of their parent group.
 - **Screenshot that restores your view**: Claude sees the viewport image directly. When it asks for a specific view (iso, top, front...), the camera changes only for the capture, and your own view comes back afterwards.

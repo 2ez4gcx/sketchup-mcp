@@ -117,3 +117,10 @@ FURNISH A ROOM WITHOUT BEING A DESIGNER (1.8)
   - The wardrobe is too big: make it 1.8 m wide and move it to the wall next to the door.
   - Furnish the bathroom 2.4 x 1.8 m, then list the passages that are under 600 mm.
   - Give me the furniture list of the whole flat by room, with quantities.
+
+FURNITURE AS 2D SYMBOLS FOR A CAD PLAN (1.9)
+  - List the pieces of furniture you find in this model. Do not change anything.
+  - Export the furniture as plan symbols to D:/Export/furniture.dxf, cut at 1200 mm.
+  - Only the pieces inside the selected group, each selected group as one piece.
+  - Which pieces have no name? Show me where they are, I will name them.
+  - With AutoCAD MCP: insert D:/Export/furniture.dxf into the drawing as blocks, not exploded.

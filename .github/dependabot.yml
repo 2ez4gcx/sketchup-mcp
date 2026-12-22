@@ -1,0 +1,23 @@
+# Weekly pull requests for newer versions; ci.yml builds and tests each of them. Nothing is merged or released by itself.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /mcpb
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      # one pull request for all the small ones; a new major version comes alone
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ['*']

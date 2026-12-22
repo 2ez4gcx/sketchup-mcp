@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>{{TITLE}}</title>
+<meta name="generator" content="SketchUp MCP {{VERSION}}">
+<link rel="stylesheet" href="walk.css">
+</head>
+<body>
+<canvas id="stage"></canvas>
+<header id="bar">
+  <h1 id="title">{{TITLE}}</h1>
+  <nav>
+    <button type="button" id="viewsButton" hidden></button>
+    <button type="button" id="flyButton" aria-pressed="false"></button>
+    <button type="button" id="fullButton" hidden></button>
+  </nav>
+</header>
+<div id="views" hidden></div>
+<p id="help"></p>
+<i id="crosshair" aria-hidden="true"></i>
+<p id="prompt" hidden></p>
+<div id="stick" hidden><i id="stickKnob"></i></div>
+<div id="loader" role="status"><span id="loaderText"></span><b><i id="loaderBar"></i></b></div>
+<p id="error" role="alert" hidden></p>
+<script type="module" src="app.js"></script>
+</body>
+</html>

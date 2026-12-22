@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { unzipSync, zipSync } from 'fflate';
+import { buildViewer } from './build-viewer.mjs';
 import { checkVersions } from './versions.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -66,6 +67,9 @@ write('icon.png', fs.readFileSync(path.join(ROOT, 'icon.png')));
 write('server/THIRD_PARTY_NOTICES.txt', NOTICES);
 write('LICENSE', fs.readFileSync(path.join(REPO, 'LICENSE')));
 fs.writeFileSync(path.join(DIST, 'THIRD_PARTY_NOTICES.txt'), NOTICES);
+// The web walk viewer (export_web_walk copies it into each exported folder).
+const viewer = await buildViewer();
+for (const f of fs.readdirSync(viewer.out)) write(`server/webwalk/${f}`, fs.readFileSync(path.join(viewer.out, f)));
 write('bridge/su_mcp.rb', loaderRb);
 write('bridge/su_mcp/main.rb', mainRb);
 

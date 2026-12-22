@@ -549,8 +549,8 @@ end
 true`);
   const t17 = await must('interior_takeoff', { by_room: true });
   const twin = t17.rows.find((x) => x.tag === 'FL-31 T twin') || {};
-  check('1.7 two room groups with the same name: added together (8.00) and reported', near(twin.quantity, 8, 0.01)
-    && (t17.warnings || []).some((w) => w.startsWith('2 room groups are named "T twin"')), JSON.stringify([twin.quantity, t17.warnings]));
+  check('1.10 two rooms of one name in different places: 8.00 in all, kept apart per room and reported', near(twin.quantity, 8, 0.01) && near(twin.by_room?.['T twin (2)'], 4, 0.01)
+    && (t17.warnings || []).some((w) => w.startsWith('2 rooms in different places are named "T twin"')), JSON.stringify([twin.quantity, t17.warnings]));
   const off = await rubyJson(`b = KhuongDoan::SuMcp
 Sketchup.write_default('SuMcp', 'run_ruby', false)
 r = begin
@@ -663,6 +663,231 @@ puts({ 'root' => root.entityID, 'defs' => m.definitions.size, 'count' => root.en
 root = m.find_entity_by_id(${p19.root})
 puts({ 'defs' => m.definitions.size, 'count' => root.entities.size }.to_json)`);
   check('1.9 plan_symbols: nothing was added to the model', after19.defs === p19.defs && after19.count === p19.count, JSON.stringify([after19, p19.defs, p19.count]));
+  // ---- 1.10: names and picture, kept reading, building, elevation; the web walk
+  const r110 = await S.tool('plan_symbols', { entity_ids: [p19.root], labels: { [String(p19.pieces[0].id)]: 'T Meeting chair' } });
+  check('1.10 plan_symbols: a label names the block without touching the model, a picture comes with the answer',
+    !r110.isError && r110.json.symbols.some((x) => x.name === 'T_MEETING_CHAIR' && x.count === 4) && r110.content.some((c) => c.type === 'image' && c.mimeType === 'image/png'), r110.txt.slice(0, 300));
+  const img110 = r110.content.find((c) => c.type === 'image');
+  if (img110) fs.writeFileSync(path.join(OUT, 'plan110.png'), Buffer.from(img110.data, 'base64'));
+  const h110 = await rubyJson(`m = Sketchup.active_model
+m.start_operation('T house', true)
+house = m.entities.add_group
+house.name = 'T house'
+box = lambda do |ents, name, tag, x, y, z, w, d, h|
+  g = ents.add_group
+  f = g.entities.add_face([x.mm, y.mm, z.mm], [(x + w).mm, y.mm, z.mm], [(x + w).mm, (y + d).mm, z.mm], [x.mm, (y + d).mm, z.mm])
+  f.reverse! if f.normal.z < 0
+  f.pushpull(h.mm)
+  g.name = name
+  g.layer = m.layers.add(tag) if tag
+  g
+end
+e = house.entities
+box.call(e, 'floor', 'FL-31 T floor', 30_000, 0, -20, 6000, 4000, 20)
+box.call(e, 'wall N', 'WL-31 T wall', 30_000, 4000, 0, 6000, 100, 2700)
+box.call(e, 'wall W', 'WL-31 T wall', 29_900, 0, 0, 100, 4100, 2700)
+box.call(e, 'wall S1', 'WL-31 T wall', 30_000, -100, 0, 2000, 100, 2700)
+box.call(e, 'wall S2', 'WL-31 T wall', 32_900, -100, 0, 3100, 100, 2700)
+door = box.call(e, 'T leaf', 'DR-31 T door', 32_000, -70, 0, 900, 40, 2100)
+shelf = box.call(e, 'T shelf', 'JN-31 T shelf', 31_000, 3700, 0, 1200, 300, 1800)
+seat = box.call(e, 'T bench', 'FN-31 T bench', 33_000, 1500, 0, 1500, 400, 450)
+m.commit_operation
+puts({ 'house' => house.entityID, 'door' => door.entityID, 'shelf' => shelf.entityID, 'seat' => seat.entityID }.to_json)`);
+  const jsonB = path.join(OUT, 'house110.json');
+  const plan110 = await must('plan_symbols', { within: [29000, -500, 37000, 4500], building: true, preview: false, json_path: jsonB, overwrite: true });
+  const walls110 = JSON.parse(fs.readFileSync(jsonB, 'utf8')).building.entities.filter((e) => e.kind === 'wall');
+  const m2 = walls110.reduce((t, e) => t + e.points.reduce((q, p, i) => q + p[0] * e.points[(i + 1) % e.points.length][1] - e.points[(i + 1) % e.points.length][0] * p[1], 0) / 2, 0) / 1e6;
+  const d110 = plan110.building?.doors ?? [];
+  check('1.10 plan_symbols building: the 4 walls as closed outlines on A-WALL (touching ones are joined; 1.52 m2 in all), the door 900 wide at (32450, -50), and the 2 pieces of the room only',
+    plan110.pieces === 2 && walls110.length >= 1 && walls110.every((e) => e.closed && e.layer === 'A-WALL') && near(Math.abs(m2), 1.52, 0.002) && d110.length === 1 && d110[0].width === 900 && near(d110[0].at[0], 32450, 2) && near(d110[0].at[1], -50, 30), JSON.stringify([m2, plan110.pieces, plan110.building]).slice(0, 700));
+  const time = async (f) => { const t = Date.now(); const v = await f(); return [Date.now() - t, v]; };
+  const stateOf = () => rubyJson(`puts({ 'mod' => Sketchup.active_model.modified?, 'n' => Sketchup.active_model.definitions.size }.to_json)`);
+  const before110 = await stateOf();
+  const [t1] = await time(() => must('plan_symbols', { building: true, preview: false }));
+  await ruby(`g = Sketchup.active_model.find_entity_by_id(${h110.seat})
+g.transform!(Geom::Transformation.translation([500.mm, 0, 0]))`);
+  const moved = await must('plan_symbols', { within: [29000, -500, 37000, 4500], preview: false });
+  check('1.10 plan_symbols: after a piece is moved in SketchUp the kept reading is dropped (the bench is 500 mm further)',
+    near(moved.instances.find((i) => i.id === h110.seat)?.at[0], 34250, 1), JSON.stringify(moved.instances));
+  await ruby(`g = Sketchup.active_model.find_entity_by_id(${h110.seat})
+g.transform!(Geom::Transformation.scaling(g.bounds.min, 2, 1, 1))`);
+  const wider = await must('plan_symbols', { within: [29000, -500, 37000, 4500], preview: false });
+  check('1.10 plan_symbols: so is a size (3000 instead of 1500)', wider.symbols.some((x) => x.size[0] === 3000 && x.size[2] === 450), JSON.stringify(wider.symbols.map((x) => [x.name, x.size])));
+  await ruby(`Sketchup.active_model.layers.to_a.find { |l| l.name == 'JN-31 T shelf' }.visible = false`);
+  const hid = await must('plan_symbols', { within: [29000, -500, 37000, 4500], preview: false });
+  await ruby(`Sketchup.active_model.layers.to_a.find { |l| l.name == 'JN-31 T shelf' }.visible = true`);
+  const seen = await must('plan_symbols', { within: [29000, -500, 37000, 4500], preview: false });
+  check('1.10 plan_symbols: a tag switched off hides its piece, switched on again it is back', hid.pieces === 1 && seen.pieces === 2, JSON.stringify([hid.pieces, seen.pieces]));
+  // a scene that hides the shelf, and the way back to the scene that shows it: same tags, no undo step
+  const quiet = async (code) => { const q = await S.tool('run_ruby', { code, undo_step: false }); if (q.isError) throw new Error(q.txt); return q; };
+  await ruby(`m = Sketchup.active_model
+m.options['PageOptions']['ShowTransition'] = false
+m.pages.add('T all')
+m.find_entity_by_id(${h110.shelf}).hidden = true
+m.pages.add('T no shelf')`);
+  const pageHid = await must('plan_symbols', { within: [29000, -500, 37000, 4500], preview: false });
+  await quiet("m = Sketchup.active_model; m.pages.selected_page = m.pages['T all']");
+  const pageAll = await must('plan_symbols', { within: [29000, -500, 37000, 4500], preview: false });
+  await quiet("m = Sketchup.active_model; m.pages.selected_page = m.pages['T no shelf']");
+  const pageBack = await must('plan_symbols', { within: [29000, -500, 37000, 4500], preview: false });
+  await quiet("m = Sketchup.active_model; m.pages.selected_page = m.pages['T all']");
+  check('1.10 plan_symbols: a scene that hides a piece and one that shows it each give their own answer', pageHid.pieces === 1 && pageAll.pieces === 2 && pageBack.pieces === 1, JSON.stringify([pageHid.pieces, pageAll.pieces, pageBack.pieces]));
+  // a window glued to a wall face cuts an opening that is no edge of the wall
+  const glued = await rubyJson(`m = Sketchup.active_model
+m.start_operation('T glued window', true)
+d = m.definitions.add('T glued window')
+f = d.entities.add_face([0, 0, 0], [900.mm, 0, 0], [900.mm, 1200.mm, 0], [0, 1200.mm, 0])
+f.erase!
+b = d.behavior
+b.is2d = true
+b.cuts_opening = true
+b.snapto = SnapTo_Arbitrary
+house = m.find_entity_by_id(${h110.house})
+wall = house.entities.grep(Sketchup::Group).find { |g| g.name == 'wall N' }
+face = wall.entities.grep(Sketchup::Face).find { |q| q.normal.y < -0.9 }
+at = lambda { |x| Geom::Transformation.axes(Geom::Point3d.new(x.mm, 4000.mm, 900.mm), X_AXIS, Z_AXIS, Y_AXIS.reverse) }
+win = wall.entities.add_instance(d, at.call(31_000))
+win.glued_to = face
+m.commit_operation
+cut = (16.2 - face.area * 0.00064516).round(3)
+read = lambda do
+  ref = wall.definition.entityID
+  row = KhuongDoan::SuMcp.cmd_plan_tree({})['defs'].find { |q| q['ref'] == ref }
+  [row['k'], KhuongDoan::SuMcp.cmd_plan_geometry('defs' => [ref])['geo'][ref.to_s]]
+end
+k0, g0 = read.call
+m.start_operation('T slide', true)
+win.transform!(Geom::Transformation.translation([1500.mm, 0, 0]))
+win.glued_to = face unless win.glued_to
+m.commit_operation
+k1, g1 = read.call
+xs = lambda { |g| g['p'].each_slice(3).map { |p| p[0].round }.uniq.sort }
+puts({ 'glued' => !win.glued_to.nil?, 'cut_m2' => cut, 'same' => k0 == k1, 'x0' => xs.call(g0), 'x1' => xs.call(g1) }.to_json)`);
+  check('1.10 plan_symbols: a window glued to a wall and moved gives the wall another mark, and its opening is read at the new place',
+    glued.glued && !glued.same && glued.x0.includes(31000) && glued.x0.includes(31900) && glued.x1.includes(32500) && glued.x1.includes(33400) && !glued.x1.includes(31000), JSON.stringify(glued));
+  await ruby(`m = Sketchup.active_model
+wall = m.find_entity_by_id(${h110.house}).entities.grep(Sketchup::Group).find { |g| g.name == 'wall N' }
+wall.entities.erase_entities(wall.entities.grep(Sketchup::ComponentInstance))`);
+  // nothing is read while a group is open for editing (SketchUp 2020+ can open one from Ruby)
+  const opened = await rubyJson(`m = Sketchup.active_model
+m.active_path = [m.find_entity_by_id(${h110.house})] if m.respond_to?(:active_path=)
+puts({ 'open' => !(m.active_path || []).empty? }.to_json)`);
+  if (opened.open) {
+    const a = await S.tool('plan_symbols', { preview: false }), b = await S.tool('export_web_walk', { folder: path.join(OUT, 'web-open') });
+    await ruby('Sketchup.active_model.active_path = nil');
+    check('1.10 a group open for editing: plan_symbols and export_web_walk ask to close it, no file is written', a.isError && b.isError && /open for editing/.test(a.txt) && /open for editing/.test(b.txt) && !fs.existsSync(path.join(OUT, 'web-open', 'model', 'scene.gltf')), `${a.txt.slice(0, 200)} | ${b.txt.slice(0, 200)}`);
+  }
+  check('1.10 plan_symbols changes nothing in the model (no definition added)', (await stateOf()).n === before110.n + 1, JSON.stringify([before110, t1]));
+  const el110 = await must('elevation_symbols', { look: 'north', within: [30000, 0, 36000, 4000], origin: [30000, 4000], preview: false });
+  const shelfAt = el110.instances.find((i) => i.id === h110.shelf);
+  check('1.10 elevation_symbols: looking north, the shelf stands 1600 along the wall, centre 900 high, behind the bench',
+    el110.pieces === 2 && !!shelfAt && near(shelfAt.at[0], 1600, 1) && near(shelfAt.at[1], 900, 1) && el110.instances[0].id === h110.shelf, JSON.stringify(el110.instances));
+  // ---- 1.10 the ceiling plan, hidden lines, walls that turn, rooms of one name, two takeoffs compared
+  const x110 = await rubyJson(`m = Sketchup.active_model
+m.start_operation('T ceiling', true)
+tag = lambda { |n| m.layers.add(n) }
+suite = lambda do |x|
+  r = m.entities.add_group
+  r.name = 'T Suite'
+  board = lambda do |name, t, z, h|
+    g = r.entities.add_group
+    f = g.entities.add_face([x.mm, 0, z.mm], [(x + 4000).mm, 0, z.mm], [(x + 4000).mm, 3000.mm, z.mm], [x.mm, 3000.mm, z.mm])
+    f.reverse! if f.normal.z < 0
+    f.pushpull(h.mm)
+    g.name = name
+    g.layer = tag.call(t)
+  end
+  board.call('floor', 'FL-61 T oak', -12, 12)
+  board.call('ceiling', 'CL-61 T board', 2700, 12)
+  r
+end
+suites = [suite.call(50_000), suite.call(55_000)]
+d = m.definitions.add('T downlight')
+c = d.entities.add_circle([0, 0, 2690.mm], [0, 0, 1], 45.mm, 24)
+f = d.entities.add_face(c)
+f.reverse! if f.normal.z < 0
+f.pushpull(60.mm)
+lamps = [[1000, 1000], [3000, 1000], [1000, 2000], [3000, 2000]].map { |x, y| i = suites[0].entities.add_instance(d, Geom::Transformation.new([(50_000 + x).mm, y.mm, 0])); i.layer = tag.call('LT-61 T downlight'); i.entityID }
+g = m.entities.add_group
+arcs = [2100, 2000].map { |r| g.entities.add_arc([62_000.mm, 0, 0], [1, 0, 0], [0, 0, 1], r.mm, 0, Math::PI / 2, 12).map { |e| [e.start.position, e.end.position] } }
+g.entities.clear!
+ring = arcs.map { |a| [a[0][0]] + a.map(&:last) }
+f = g.entities.add_face(ring[0] + ring[1].reverse)
+f.reverse! if f.normal.z < 0
+f.pushpull(2700.mm)
+g.name = 'T curved'
+g.layer = tag.call('PA-61 T curved')
+# an L with a window 400 x 500 and a niche 60 deep; the finish of a room of 4 x 3 m as one ring with a window and a doorway
+turn = lambda do |name, t, outline, inner, cuts|
+  q = m.entities.add_group
+  at = lambda { |x, y, z| [(70_000 + x).mm, y.mm, z.mm] }
+  f = q.entities.add_face(outline.map { |x, y| at.call(x, y, 0) })
+  q.entities.add_face(inner.map { |x, y| at.call(x, y, 0) }).erase! if inner
+  f.reverse! if f.normal.z < 0
+  f.pushpull(2700.mm)
+  cuts.each { |pts, deep| q.entities.add_face(pts.map { |c| at.call(*c) }).pushpull(-deep.mm) }
+  q.name = name
+  q.layer = tag.call(t)
+  q
+end
+turn.call('T corner', 'PA-62 T corner', [[0, 0], [4000, 0], [4000, 100], [100, 100], [100, 3000], [0, 3000]], nil,
+          [[[[1000, 0, 1000], [1400, 0, 1000], [1400, 0, 1500], [1000, 0, 1500]], 100], [[[2000, 0, 1000], [2600, 0, 1000], [2600, 0, 1600], [2000, 0, 1600]], 60]])
+turn.call('T ring', 'WL-62 T ring', [[6000, 0], [10_000, 0], [10_000, 3000], [6000, 3000]], [[6012, 12], [9988, 12], [9988, 2988], [6012, 2988]],
+          [[[[6000, 1600, 900], [6000, 2800, 900], [6000, 2800, 2400], [6000, 1600, 2400]], 12], [[[6000, 300, 0], [6000, 1200, 0], [6000, 1200, 2100], [6000, 300, 2100]], 12]])
+m.commit_operation
+puts({ 'lamps' => lamps, 'suites' => suites.map(&:entityID) }.to_json)`);
+  const roof = { within: [49000, -500, 60000, 3500], ceiling: true, preview: false };
+  const ceil110 = await must('plan_symbols', { ...roof, dxf_path: path.join(OUT, 'ceiling.dxf'), overwrite: true });
+  check('1.10 ceiling plan: 4 downlights of one symbol on E-LITE, two ceilings of 12 m2 at 2700, written to the DXF',
+    ceil110.pieces === 4 && ceil110.symbols.length === 1 && ceil110.symbols[0].kind === 'downlight' && ceil110.symbols[0].layer === 'E-LITE' && ceil110.ceiling.levels.map((l) => [l.height, l.area_m2].join(':')).join() === '2700:12,2700:12'
+    && ceil110.instances.some((i) => i.at.join() === '51000,1000') && /\+2700/.test(fs.readFileSync(path.join(OUT, 'ceiling.dxf'), 'latin1')), JSON.stringify(ceil110).slice(0, 700));
+  const csvA = path.join(OUT, 'before.csv'), csvN = path.join(OUT, 'after.csv');
+  const boqA = await must('interior_takeoff', { by_room: true, csv_path: csvA, overwrite: true });
+  const curved = boqA.rows.find((x) => x.tag === 'PA-61 T curved') || {};
+  const chord = (2 * (2100 + 2000) / 2) * Math.sin(Math.PI / 48) * 12 * 2.7 / 1000;
+  check('1.10 takeoff: a curved wall drawn as a solid is the mean of its two sides, without a warning', near(curved.quantity, chord, 0.006) && !(curved.warnings || []).some((w) => /[Cc]urved|Not thin/.test(w)), JSON.stringify([chord, curved]));
+  const added = await must('interior_takeoff', { min_deduction_m2: 0.25 });
+  const turned = ['PA-62 T corner', 'WL-62 T ring'].map((t) => [boqA, added].map((b) => b.rows.find((x) => x.tag === t)?.quantity));
+  check('1.10 takeoff: a corner with a small window (added back below min_deduction) and a niche (no opening); the finish of a room as one ring with a window and a doorway',
+    near(turned[0][0], 18.47, 0.011) && near(turned[0][1], 18.67, 0.011) && near(turned[1][0], 33.98, 0.011) && near(turned[1][1], 33.98, 0.011), JSON.stringify(turned));
+  const oak = boqA.rows.find((x) => x.tag === 'FL-61 T oak') || {};
+  check('1.10 takeoff: two rooms of one name next to each other are kept apart and named in a warning', oak.by_room?.['T Suite'] === 12 && oak.by_room?.['T Suite (2)'] === 12 && boqA.warnings.some((w) => /"T Suite \(2\)" \(id \d+\)/.test(w)), JSON.stringify([oak.by_room, boqA.warnings]));
+  await ruby(`m = Sketchup.active_model
+m.find_entity_by_id(${x110.lamps[0]}).erase!
+m.find_entity_by_id(${x110.suites[1]}).erase!`);
+  const boqN = await must('interior_takeoff', { by_room: true, csv_path: csvN, compare_with: csvA, overwrite: true });
+  const ch110 = Object.fromEntries((boqN.compared_with?.changes || []).map((c) => [c.tag, c]));
+  check('1.10 takeoff compared with the one before: one lamp less, one room of floor and ceiling gone, nothing else',
+    Object.keys(ch110).sort().join() === 'CL-61 T board,FL-61 T oak,LT-61 T downlight' && ch110['LT-61 T downlight'].difference === -1 && ch110['FL-61 T oak'].difference === -12 && ch110['FL-61 T oak'].by_room['T Suite (2)'].after === 0
+    && fs.readFileSync(csvN, 'utf8').split('\r\n')[0].includes('Previous,Difference,Change (%)'), JSON.stringify(boqN.compared_with).slice(0, 700));
+  const front110 = { look: 'north', within: [30000, 0, 36000, 4000], origin: [30000, 4000], preview: false };
+  await ruby(`m = Sketchup.active_model
+g = m.entities.add_group
+f = g.entities.add_face([31_500.mm, 2000.mm, 0], [33_000.mm, 2000.mm, 0], [33_000.mm, 2600.mm, 0], [31_500.mm, 2600.mm, 0])
+f.reverse! if f.normal.z < 0
+f.pushpull(1000.mm)
+g.name = 'T counter'
+g.layer = m.layers.add('JN-61 T counter')`);
+  const trim110 = await must('elevation_symbols', front110), whole110 = await must('elevation_symbols', { ...front110, trim_hidden: false });
+  const shelfT = trim110.symbols.find((s) => s.trimmed);
+  check('1.10 elevation: the part of the shelf behind the counter is not drawn (a block of its own, _T1); trim_hidden=false keeps it whole',
+    !!shelfT && shelfT.name === `${shelfT.of}_T1` && /SHELF/.test(shelfT.name) && trim110.instances.find((i) => i.id === h110.shelf)?.symbol === shelfT.name && !whole110.symbols.some((s) => s.trimmed), JSON.stringify([trim110.symbols, whole110.symbols]).slice(0, 600));
+  const web = path.join(OUT, 'web');
+  const walk = await must('export_web_walk', { folder: web, title: 'T walk', language: 'en', current_view: true, preview: true, overwrite: true });
+  const gltf = JSON.parse(fs.readFileSync(path.join(web, 'model', 'scene.gltf'), 'utf8'));
+  const bin = fs.statSync(path.join(web, 'model', 'scene.bin')).size;
+  const leaf = (gltf.nodes || []).filter((n) => n.extras && n.extras.cat === 'door' && /leaf/i.test(n.name || ''));
+  check('1.10 export_web_walk: glTF 2.0 whose buffer has the size it says, the door leaf as a node of its own, the page and the model served on 127.0.0.1',
+    gltf.asset.version === '2.0' && gltf.buffers[0].byteLength === bin && leaf.length === 1 && fs.existsSync(path.join(web, 'app.js'))
+    && (await fetch(walk.preview_url)).status === 200 && (await fetch(new URL('model/scene.bin', walk.preview_url))).status === 200, JSON.stringify([gltf.asset, gltf.buffers, bin, leaf.length, (gltf.nodes || []).map((n) => n.name).slice(0, 20)]));
+  const guessed = (gltf.nodes || []).filter((n) => n.extras && n.extras.guess).map((n) => n.name);
+  check('1.10 export_web_walk: windows, wall panels and furniture on their own tags are never taken for doors', !guessed.some((n) => /^(WL|WN|GL|FN|JN|SN|PA)-|headboard|panel|glass/.test(n)), guessed.join());
+  fs.writeFileSync(path.join(web, 'model', 'tex', 't99_old_logo.png'), 'x');
+  await must('export_web_walk', { folder: web, title: 'T walk', language: 'en', current_view: true, overwrite: true });
+  check('1.10 export_web_walk: a texture left by an earlier export is removed, the ones in use stay',
+    !fs.existsSync(path.join(web, 'model', 'tex', 't99_old_logo.png')) && (gltf.images || []).every((im) => fs.existsSync(path.join(web, 'model', im.uri))), fs.readdirSync(path.join(web, 'model', 'tex')).join());
+  const again110 = await S.tool('export_web_walk', { folder: web });
+  check('1.10 export_web_walk: refuses to overwrite without overwrite=true', again110.isError && /overwrite/.test(again110.txt), again110.txt.slice(0, 200));
   const q25 = (await must('interior_takeoff', { rules: 'vn' })).rows.find((x) => x.tag === 'WL-22 T quarter') || {};
   check('1.6.1 rules=vn: an opening of exactly 0.25 m2 is deducted (5.400 - 0.250 = 5.150)', near(q25.quantity, 5.15, 0.001) && near(q25.deducted_m2, 0.25, 0.001) && !q25.not_deducted_m2, JSON.stringify(q25));
 } catch (e) {

@@ -7,10 +7,15 @@
 //            roots:[kid], materials:[names], tags:[names] }
 //   kid  = { id, def, name, tag, mat, hid, t:[xx,xy,xz, yx,yy,yz, zx,zy,zz, ox,oy,oz] }   (axes with scale, origin in mm)
 //   geo  = { p:[x,y,z,...], t:[a,b,c,...], f:[triangles of face 0, of face 1, ...], e:[a,b,flags,fa,fb,...] }
+//   tree.top = the faces and edges outside any group, as one more definition (without kids), when the bridge sends it
 //          flags: 1 soft, 2 smooth, 4 hidden; fa/fb: faces at the edge or -1
 // All lengths in mm.
 
-const ID = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+import { guessPiece, kindOfName, PIECE_NAMES } from './pieceguess.mjs';
+import { CEILING_NAMES, ceilingKindOfName, ceilingKindOfSize, ceilingLayer, drawCeiling, findCeiling, stripWidth, upsideDown } from './ceiling.mjs';
+import { keepDepth, trimHidden } from './hiddenlines.mjs';
+
+export const ID = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const DEG = 180 / Math.PI;
 
 // ---------------------------------------------------------------- affine maps (12 numbers, columns then origin)
@@ -26,7 +31,7 @@ export function mul(a, b) {
 }
 const ap = (t, x, y, z) => [t[0] * x + t[3] * y + t[6] * z + t[9], t[1] * x + t[4] * y + t[7] * z + t[10], t[2] * x + t[5] * y + t[8] * z + t[11]];
 
-function boxOf(b, t) {
+export function boxOf(b, t) {
   const o = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   for (let i = 0; i < 8; i++) {
     const p = ap(t, b[i & 1 ? 3 : 0], b[i & 2 ? 4 : 1], b[i & 4 ? 5 : 2]);
@@ -35,7 +40,7 @@ function boxOf(b, t) {
   return o;
 }
 const boxJoin = (a, b) => (a ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2]), Math.max(a[3], b[3]), Math.max(a[4], b[4]), Math.max(a[5], b[5])] : b.slice());
-const near = (a, b, g) => a[0] - g <= b[3] && b[0] - g <= a[3] && a[1] - g <= b[4] && b[1] - g <= a[4] && a[2] - g <= b[5] && b[2] - g <= a[5];
+export const near = (a, b, g) => a[0] - g <= b[3] && b[0] - g <= a[3] && a[1] - g <= b[4] && b[1] - g <= a[4] && a[2] - g <= b[5] && b[2] - g <= a[5];
 
 // ---------------------------------------------------------------- names and tags
 // "FN-01 Sofa" -> FN; "Walls" -> null (the rule of the bridge)
@@ -45,9 +50,9 @@ export function tagCode(name) {
 }
 export const ITEM_CODES = ['FN', 'JN', 'SN', 'EQ', 'DE'];
 // tags of the building itself (LT is neither: a floor lamp is a piece, a ceiling light lies above z_top)
-const ARCH_CODES = ['FL', 'SK', 'WL', 'PA', 'CL', 'CO', 'DR', 'WN', 'GL', 'CU', 'EX', 'RF'];
+export const ARCH_CODES = ['FL', 'SK', 'WL', 'PA', 'CL', 'CO', 'DR', 'WN', 'GL', 'CU', 'EX', 'RF'];
 const SHAPE_WORDS = /^(mesh|object|obj|line|rectangle|circle|box|cylinder|shape|plane|sphere|polygon|arc|curve|solid|extrusion|loft|group|component|nhom|cum|khoi|layer|untitled|new|copy|instance|part|body|element)$/;
-const fold = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase().trim();
+export const fold = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase().trim();
 
 /** A name that says nothing about the piece: empty, "Component#25", "Circle030", a material or tag name, a random string. */
 export function junkName(name, lists) {
@@ -76,13 +81,82 @@ const BUILDING = {
   flat: ['floor', 'floors', 'san', 'slab', 'ceiling', 'ceilings', 'tran', 'beam', 'beams', 'dam', 'roof', 'mai'],
   stair: ['stair', 'stairs', 'staircase', 'cau thang'],
 };
-const words = (text) => ` ${fold(text).replace(/[^a-z0-9]+/g, ' ').trim()} `;
-const hasWord = (text, list) => { const t = words(text); return list.some((w) => t.includes(` ${w} `)); };
-function buildingName(name, sx, sy, sz) {
-  if (!name) return false;
+export const words = (text) => ` ${fold(text).replace(/[^a-z0-9]+/g, ' ').trim()} `;
+export const hasWord = (text, list) => { const t = words(text); return list.some((w) => t.includes(` ${w} `)); };
+// "Cửa hàng" is a shop, not a door
+export const bare = (name) => fold(name).replace(/\bcua (hang|hieu|tiem)\b/g, ' ');
+function buildingName(text, sx, sy, sz, thick = 600) {
+  if (!text) return false;
+  const name = bare(text);
   if (hasWord(name, BUILDING.upright) && sz >= 1800 && (Math.min(sx, sy) <= 400 || Math.max(sx, sy) >= 2500)) return true;
-  if (hasWord(name, BUILDING.flat) && sz <= 600 && Math.max(sx, sy) >= 1500) return true;
+  if (hasWord(name, BUILDING.flat) && sz <= thick && Math.max(sx, sy) >= 1500) return true;
   return hasWord(name, BUILDING.stair) && sz >= 1500 && Math.max(sx, sy) >= 1500;
+}
+
+/** "EX-01 Cột C1" -> { code: EX, rest: "Cột C1" }: a name made like a tag (its number is needed: "CO table" is a table). */
+export function codeOfName(name) {
+  const m = String(name ?? '').trim().match(/^([A-Za-z]{2,3})[-_ ]?\d{1,3}(?=[\s\-_.:]|$)(.*)$/);
+  return m && ARCH_CODES.includes(m[1].toUpperCase()) ? { code: m[1].toUpperCase(), rest: m[2] } : null;
+}
+/**
+ * The code of a group named after a tag of the building. "FL1", "GL 1", "CO1" are also what storeys and blocks of a
+ * project are called: such a group is opened when it holds pieces. pieces: how many children have the size of one.
+ */
+function buildingCode(name, sx, sy, sz, pieces) {
+  const c = codeOfName(name);
+  if (!c || kindOfName(name)) return null;
+  if (['FL', 'GL', 'CO', 'EX', 'PA'].includes(c.code)) {
+    const what = wordKind(c.rest);
+    if ((!what || what === 'flat') && (pieces >= 2 || (pieces === 1 && sz > 600 && Math.min(sx, sy) >= 1500))) return null;
+  }
+  return c.code;
+}
+/** On a tag such as "4. VÁCH KÍNH BAO" or "Walls": the thing itself, not a big group on that tag (its parts are looked at). */
+function buildingTag(own, tag, name, def, sx, sy, sz, maxSize) {
+  // "Tầng 1 - Sàn 1", "Ground floor" are tags of a whole storey: a low bed or a bench on them is not a floor
+  if (!tag || kindOfName(name) || !buildingName(tag, sx, sy, sz, Math.max(sx, sy) > maxSize ? 600 : 150)) return false;
+  if (sz <= 600) return true;
+  return Math.min(sx, sy) <= (own ? 400 : 250) || !def.kids.length;
+}
+const KIND_WORDS = [
+  ['glass', ['curtain wall', 'curtain walls', 'mat dung']],
+  ['curtain', ['curtain', 'curtains', 'blind', 'blinds', 'drape', 'drapes', 'rem', 'man cua']],
+  ['glass', ['window', 'windows', 'cua so']],
+  ['door', ['door', 'doors', 'cua', 'cua di']],
+  ['glass', ['glass', 'glazing', 'kinh']],
+  ['column', ['column', 'columns', 'cot']],
+  ['stair', BUILDING.stair],
+  ['wall', ['wall', 'walls', 'tuong', 'vach', 'partition']],
+  ['flat', BUILDING.flat],
+];
+export function wordKind(text) {
+  if (!text) return null;
+  const t = bare(text);
+  return KIND_WORDS.find(([, list]) => hasWord(t, list))?.[0] ?? null;
+}
+const CODE_KIND = { DR: 'door', WN: 'glass', GL: 'glass', FL: 'flat', CL: 'flat', CO: 'flat', SK: 'wall', WL: 'wall', PA: 'wall', CU: 'curtain', RF: 'reference' };
+// one text with its own code: the code says what it is, the words what it is made of ("DR-02 Cửa đi nhôm kính", "WL-02 Ốp cột gỗ")
+function codeKind(code, text) {
+  const w = wordKind(text);
+  if (code === 'GL') return w === 'door' ? 'door' : 'glass';
+  if (code === 'WL' || code === 'PA') return hasWord(bare(text), ['vach kinh', 'glass wall', 'glass partition', 'glazed partition', 'glazed wall']) ? 'glass' : 'wall';
+  if (code === 'CO') return w ?? 'flat';
+  return CODE_KIND[code] ?? w;
+}
+/** What a part of the building is on a plan: wall, column, door, glass, stair, curtain, or flat (floors, ceilings, beams: not cut). */
+export function buildingKind(name, tag, code) {
+  const c = codeOfName(name);
+  const n = c ? codeKind(c.code, c.rest) : wordKind(name);
+  if (code === 'CU' || code === 'DR' || code === 'WN') return CODE_KIND[code];
+  if (code === 'GL') return n === 'door' ? 'door' : 'glass';
+  return n ?? (code ? codeKind(code, tag) : wordKind(tag));
+}
+
+/** An air conditioner on the wall: not a cassette or a unit over the ceiling. */
+function wallUnit(name, tag, box) {
+  const kind = ceilingKindOfName(name) ?? ceilingKindOfName(tag);
+  return kind === 'ac_unit' && Math.min(box[3] - box[0], box[4] - box[1]) <= 350
+    && !hasWord(`${name ?? ''} ${tag ?? ''}`, ['cassette', 'am tran', 'giau tran', 'ap tran', 'ceiling', 'duct', 'ducted', 'ong gio', 'fcu', 'fan coil']);
 }
 
 function matcher(list) {
@@ -147,6 +221,7 @@ export function findItems(tree, options = {}) {
   fillBounds(tree, !!o.include_hidden);
   const sigs = [];
   const items = [];
+  const building = []; // parts of the building, for planBuilding: { id, def, t, name, tag, code, box, own_only }
   const skipped = { hidden: 0, architecture: 0, excluded_name: 0, excluded: [], above: 0, below: 0, small: 0, large: [], loose_faces: 0, empty: 0 };
   const holders = [];
 
@@ -223,7 +298,7 @@ export function findItems(tree, options = {}) {
         if (Math.max(lx, ly) <= o.max_size && Math.max(lx, ly) >= o.min_size && lz >= 100 && lb[2] < zTop && lb[5] > o.z_from - 50) {
           items.push({ ...node(), box: lb, size: [lx, ly, lz].map(Math.round), own_only: true, kind: 'loose' });
           loose = 'piece';
-        } else { skipped.loose_faces += def.nf; loose = def.nf; }
+        } else { skipped.loose_faces += def.nf; loose = def.nf; building.push({ ...node(), box: lb, own_only: true }); }
       }
       if (why) holders.push({ id: k.id, name: own || '', why, pieces: kids.length, loose_faces: loose });
       skipped.hidden += def.kids.length - kids.length;
@@ -235,17 +310,27 @@ export function findItems(tree, options = {}) {
       return;
     }
     if (o.items === 'as_given' && depth === 0) { items.push({ ...node(), kind: 'given' }); return; }
+    // (equipment on the ceiling belongs to the ceiling plan; a wall cabinet or an air conditioner on the wall that starts that
+    // high is still a piece; an elevation shows all but what lies flat on the ceiling)
+    if (code === 'EQ' && box[2] >= zTop && !wallUnit(own, tag, box) && !(Number.isFinite(o.look) && box[5] - box[2] >= Math.min(box[3] - box[0], box[4] - box[1]))) { skipped.above++; return; }
     if (code && codes.has(code)) { items.push({ ...node(), kind: 'tag' }); return; }
-    if (code && ARCH_CODES.includes(code) && !codes.has(code)) { skipped.architecture++; return; }
+    if (code && ARCH_CODES.includes(code) && !codes.has(code)) { skipped.architecture++; building.push(node()); return; }
     const sx = box[3] - box[0], sy = box[4] - box[1], sz = box[5] - box[2];
     const shown = k.name || (def.group ? '' : def.name);
-    if (excluded(shown) || (!code && buildingName(shown, sx, sy, sz))) {
+    // children of the size of a piece: counted only when a name asks for it
+    const inner = () => visible(def).filter((c) => { const b = tree.defs[c.def]?.b; return b && piece(boxOf(b, mul(t, c.t))); }).length;
+    const byCode = !code && codeOfName(shown) && buildingCode(shown, sx, sy, sz, inner());
+    // (a group "Floor 1" that holds low furniture only is as low as a floor)
+    const byWord = !code && !byCode && ((buildingName(shown, sx, sy, sz) && !(sz <= 600 && inner() > 0)) || buildingTag(k.tag === tag, tag, shown, def, sx, sy, sz, o.max_size));
+    if (excluded(shown) || byCode || byWord) {
       skipped.excluded_name++;
-      if (skipped.excluded.length < 30) skipped.excluded.push({ id: k.id, name: shown, size: [sx, sy, sz].map(Math.round) });
+      if (skipped.excluded.length < 30) skipped.excluded.push({ id: k.id, name: shown || tag, size: [sx, sy, sz].map(Math.round) });
+      if (byCode || byWord) building.push({ ...node(), code: byCode || null });
       return;
     }
     if (box[2] >= zTop) { skipped.above++; return; }
-    if (box[5] <= o.z_from - 50) { skipped.below++; return; }
+    // (a thin slab whose top is the floor is the floor)
+    if (box[5] <= o.z_from - 50 || (box[5] <= o.z_from + 1 && sz <= 100)) { skipped.below++; return; }
     const kids = visible(def);
     if (Number.isInteger(o.depth)) {
       if (depth < o.depth && kids.length) { down(); return; }
@@ -255,6 +340,7 @@ export function findItems(tree, options = {}) {
     }
     // on a plan the footprint counts: an upright strip of glass or a trim 15 mm wide is not a piece
     if (Math.max(sx, sy) < o.min_size) { skipped.small++; return; }
+    if ([sx, sy, sz].sort((p, q) => p - q)[1] <= 40) { skipped.small++; return; } // a bar, a light strip, a trim
     if (Math.max(sx, sy) > o.max_size) {
       if (kids.length) {
         // many small parts in a row (the slats of a screen, the uprights of a shelf): one long piece
@@ -266,6 +352,7 @@ export function findItems(tree, options = {}) {
       // a long counter, a bench, a screen: still one piece; floors, ceilings and walls are not
       if (sz >= 300 && sz <= 2400 && Math.min(sx, sy) <= 1500) { items.push({ ...node(), kind: 'long' }); return; }
       skipped.large.push({ id: k.id, name: k.name || def.name || '', size: [sx, sy, sz].map(Math.round) });
+      building.push(node());
       return;
     }
     if (!kids.length) {
@@ -278,8 +365,79 @@ export function findItems(tree, options = {}) {
   }
 
   for (const r of tree.roots ?? []) visit(r, ID, [], 0, '', null);
+  let list = items;
+  if (!explicit && o.items !== 'as_given' && !Number.isInteger(o.depth)) {
+    list = joinParts(tree, floorTiles(list, o, skipped), o);
+  }
+  if (o.within) {
+    const [ax, ay, bx, by] = [Math.min(o.within[0], o.within[2]), Math.min(o.within[1], o.within[3]), Math.max(o.within[0], o.within[2]), Math.max(o.within[1], o.within[3])];
+    const n = list.length;
+    list = list.filter((i) => { const x = (i.box[0] + i.box[3]) / 2, y = (i.box[1] + i.box[4]) / 2; return x >= ax && x <= bx && y >= ay && y <= by; });
+    skipped.outside = n - list.length;
+  }
   if (skipped.large.length > 30) skipped.large = [...skipped.large.slice(0, 30), { more: skipped.large.length - 30 }];
-  return { items, skipped, holders: holders.slice(0, 60), options: o };
+  return { items: list, skipped, holders: holders.slice(0, 60), building, options: o };
+}
+
+/** Thin flat things on the floor, laid edge to edge, are the floor finish; one of them alone may be a rug. */
+function floorTiles(items, o, skipped) {
+  const flat = items.filter((i) => i.kind !== 'tag' && i.size[2] <= 40 && Math.abs(i.box[2] - o.z_from) <= 60 && Math.min(i.size[0], i.size[1]) >= 90);
+  if (flat.length < 6) return items;
+  const root = flat.map((_, i) => i);
+  const find = (i) => { while (root[i] !== i) i = root[i] = root[root[i]]; return i; };
+  for (let i = 0; i < flat.length; i++) for (let j = i + 1; j < flat.length; j++) if (near(flat[i].box, flat[j].box, 8)) root[find(i)] = find(j);
+  const count = new Map();
+  flat.forEach((_, i) => count.set(find(i), (count.get(find(i)) ?? 0) + 1));
+  const out = new Set(flat.filter((_, i) => count.get(find(i)) >= 6));
+  if (out.size) skipped.floor_tiles = out.size;
+  return items.filter((i) => !out.has(i));
+}
+
+/**
+ * A piece that lies about in numbered parts ("SOFA-X_Component_01" ... "_06", an import that was never grouped): parts of
+ * the same family that lie over each other on plan are one piece. Cabinets side by side do not lie over each other.
+ */
+function joinParts(tree, items, o) {
+  const family = (i) => {
+    if (i.kind === 'tag' || !i.named || i.own_only) return null;
+    const m = fold(i.name).match(/^(.*?[a-z].*?)[\s_#\-.]*\d+$/);
+    const stem = m && m[1].replace(/[^a-z0-9]+/g, ' ').trim();
+    // "Ghế 1", "Ghế 2" are pieces; "SOFA-X_Component_01" is a part of one
+    if (stem && kindOfName(i.name) && !/\b(component|part|mesh|object|obj|group|body|chi tiet)$/.test(stem)) return null;
+    return stem && stem.replace(/ /g, '').length >= 6 ? `${stem}|${i.path.slice(0, -1).join('>')}` : null;
+  };
+  const by = new Map();
+  items.forEach((it) => { const f = family(it); if (f) { if (!by.has(f)) by.set(f, []); by.get(f).push(it); } });
+  const gone = new Set(), made = [];
+  const over = (a, b) => {
+    const w = Math.min(a[3], b[3]) - Math.max(a[0], b[0]), d = Math.min(a[4], b[4]) - Math.max(a[1], b[1]);
+    return w > 0 && d > 0 ? (w * d) / Math.max(1, Math.min((a[3] - a[0]) * (a[4] - a[1]), (b[3] - b[0]) * (b[4] - b[1]))) : 0;
+  };
+  for (const list of by.values()) {
+    if (list.length < 2 || new Set(list.map((i) => i.def)).size < 2) continue;
+    const root = list.map((_, i) => i);
+    const find = (i) => { while (root[i] !== i) i = root[i] = root[root[i]]; return i; };
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      if (near(list[i].box, list[j].box, 5) && over(list[i].box, list[j].box) >= 0.25) root[find(i)] = find(j);
+    }
+    const sets = new Map();
+    list.forEach((it, i) => { const r = find(i); if (!sets.has(r)) sets.set(r, []); sets.get(r).push(it); });
+    for (const set of sets.values()) {
+      if (set.length < 2) continue;
+      const box = set.reduce((b, i) => boxJoin(b, i.box), null);
+      const size = [box[3] - box[0], box[4] - box[1], box[5] - box[2]].map(Math.round);
+      if (Math.max(size[0], size[1]) > o.max_size) continue;
+      // one more definition that holds the parts where they stand
+      const def = tree.defs.length;
+      tree.defs.push({
+        name: '', group: true, nf: 0, ne: 0, ob: null, b: box, m: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        kids: set.map((i) => ({ id: i.id, def: i.def, name: i.source_name, tag: i.tag, mat: null, hid: false, t: i.t })),
+      });
+      set.forEach((i) => gone.add(i));
+      made.push({ ...set[0], def, t: ID.slice(), box, size, name: '', named: false, kind: 'parts', parts: set.length, ids: set.map((i) => i.id) });
+    }
+  }
+  return made.length ? [...items.filter((i) => !gone.has(i)), ...made] : items;
 }
 
 /**
@@ -443,12 +601,16 @@ export function joinSegments(segs, snap = 0.5) {
     const ux = dx / l, uy = dy / l;
     const off = Math.round((s[0] * -uy + s[1] * ux) / snap);
     const key = `${ang}:${off}`;
-    const a = s[0] * ux + s[1] * uy, b = s[2] * ux + s[3] * uy;
-    if (!lines.has(key)) lines.set(key, { ux, uy, d: s[0] * -uy + s[1] * ux, iv: [] });
-    lines.get(key).iv.push(a < b ? [a, b] : [b, a]);
+    if (!lines.has(key)) lines.set(key, []);
+    // the same bucket is not enough: far from the origin lines of slightly different directions share one
+    const on = (ln) => Math.abs(s[0] * -ln.uy + s[1] * ln.ux - ln.d) <= snap && Math.abs(s[2] * -ln.uy + s[3] * ln.ux - ln.d) <= snap;
+    let ln = lines.get(key).find(on);
+    if (!ln) lines.get(key).push(ln = { ux, uy, d: s[0] * -uy + s[1] * ux, iv: [] });
+    const a = s[0] * ln.ux + s[1] * ln.uy, b = s[2] * ln.ux + s[3] * ln.uy;
+    ln.iv.push(a < b ? [a, b] : [b, a]);
   }
   const merged = [];
-  for (const ln of lines.values()) {
+  for (const ln of [...lines.values()].flat()) {
     ln.iv.sort((p, q) => p[0] - q[0]);
     let cur = ln.iv[0].slice();
     const put = () => merged.push([cur[0] * ln.ux - ln.d * ln.uy, cur[0] * ln.uy + ln.d * ln.ux, cur[1] * ln.ux - ln.d * ln.uy, cur[1] * ln.uy + ln.d * ln.ux]);
@@ -490,6 +652,146 @@ export function joinSegments(segs, snap = 0.5) {
     out.push({ points: pts, closed });
   }
   return out;
+}
+
+/**
+ * The outline of the union of several cut solids. regions: the section segments [x0,y0,x1,y1] of each solid.
+ * Walls that touch or overlap become one outline without the lines inside the joint; walls that meet in one corner point
+ * only stay two. Returns { loops: closed loops (the solid on the left: outlines counter-clockwise, holes clockwise),
+ * loose: segments of sections that do not close (a wall drawn as one face, a mesh with gaps) }.
+ */
+export function unionOutlines(regions, { snap = 0.75, probe = 1, most = 40000 } = {}) {
+  const loops = [], loose = [];
+  // points closer than snap are one node
+  const X = [], Y = [], grid = new Map();
+  const cellKey = (i, j) => i * 67108864 + j;
+  const node = (x, y) => {
+    const i = Math.floor(x / snap), j = Math.floor(y / snap);
+    let best = -1, bd = snap;
+    for (let a = i - 1; a <= i + 1; a++) for (let b = j - 1; b <= j + 1; b++) for (const k of grid.get(cellKey(a, b)) ?? []) {
+      const d = Math.hypot(X[k] - x, Y[k] - y);
+      if (d <= bd) { bd = d; best = k; }
+    }
+    if (best >= 0) return best;
+    X.push(x); Y.push(y);
+    const key = cellKey(i, j);
+    if (!grid.has(key)) grid.set(key, []);
+    grid.get(key).push(X.length - 1);
+    return X.length - 1;
+  };
+  const pair = (a, b) => (a < b ? a * 67108864 + b : b * 67108864 + a);
+  // 1. a section is a region when every node of it has an even number of segments
+  const solid = [];
+  let total = 0;
+  for (const segs of regions) {
+    const seen = new Set(), edges = [], deg = new Map();
+    for (const s of segs) {
+      const a = node(s[0], s[1]), b = node(s[2], s[3]);
+      if (a === b || seen.has(pair(a, b))) continue;
+      seen.add(pair(a, b));
+      edges.push([a, b]);
+      deg.set(a, (deg.get(a) ?? 0) + 1); deg.set(b, (deg.get(b) ?? 0) + 1);
+    }
+    if (edges.length < 3 || [...deg.values()].some((n) => n % 2)) { loose.push(...segs); continue; }
+    const box = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const k of deg.keys()) { box[0] = Math.min(box[0], X[k]); box[1] = Math.min(box[1], Y[k]); box[2] = Math.max(box[2], X[k]); box[3] = Math.max(box[3], Y[k]); }
+    solid.push({ edges, box });
+    total += edges.length;
+  }
+  if (!solid.length) return { loops, loose };
+  if (total > most) return { loops, loose: regions.flat() };
+  // 2. all edges cut where they meet
+  const E = solid.flatMap((r) => r.edges);
+  const size = 500, cells = new Map();
+  const over = (e, f) => {
+    const [a, b] = e;
+    for (let i = Math.floor((Math.min(X[a], X[b]) - 1) / size); i <= Math.floor((Math.max(X[a], X[b]) + 1) / size); i++) {
+      for (let j = Math.floor((Math.min(Y[a], Y[b]) - 1) / size); j <= Math.floor((Math.max(Y[a], Y[b]) + 1) / size); j++) f(cellKey(i, j));
+    }
+  };
+  E.forEach((e, q) => over(e, (k) => { if (!cells.has(k)) cells.set(k, []); cells.get(k).push(q); }));
+  const parts = new Map();
+  const mark = new Int32Array(E.length).fill(-1);
+  E.forEach((e, q) => {
+    const [a, b] = e, dx = X[b] - X[a], dy = Y[b] - Y[a], l = Math.hypot(dx, dy);
+    const cuts = [[0, a], [l, b]];
+    over(e, (k) => {
+      for (const o of cells.get(k)) {
+        if (o === q || mark[o] === q) continue;
+        mark[o] = q;
+        const [c, d] = E[o];
+        const side = (n) => ((X[n] - X[a]) * -dy + (Y[n] - Y[a]) * dx) / l;
+        const along = (n) => ((X[n] - X[a]) * dx + (Y[n] - Y[a]) * dy) / l;
+        const sc = side(c), sd = side(d);
+        let touch = false;
+        for (const [n, s] of [[c, sc], [d, sd]]) {
+          if (Math.abs(s) > snap) continue;
+          const t = along(n);
+          if (t > 0 && t < l) cuts.push([t, n]);
+          touch = true;
+        }
+        if (touch || sc * sd > 0) continue;
+        const u = sc / (sc - sd), x = X[c] + u * (X[d] - X[c]), y = Y[c] + u * (Y[d] - Y[c]);
+        const t = ((x - X[a]) * dx + (y - Y[a]) * dy) / l;
+        if (t > 0 && t < l) cuts.push([t, node(x, y)]);
+      }
+    });
+    cuts.sort((p, r) => p[0] - r[0]);
+    for (let i = 1; i < cuts.length; i++) {
+      const m = cuts[i - 1][1], n = cuts[i][1];
+      if (m !== n) parts.set(pair(m, n), [m, n]);
+    }
+  });
+  // 3. what stays has the solid on one side only
+  const inside = (x, y) => solid.some(({ edges, box }) => {
+    if (x < box[0] || x > box[2] || y < box[1] || y > box[3]) return false;
+    let odd = false;
+    for (const [a, b] of edges) if ((Y[a] > y) !== (Y[b] > y) && x < X[a] + ((y - Y[a]) / (Y[b] - Y[a])) * (X[b] - X[a])) odd = !odd;
+    return odd;
+  });
+  const next = new Map();
+  let count = 0;
+  for (const [a, b] of parts.values()) {
+    const dx = X[b] - X[a], dy = Y[b] - Y[a], l = Math.hypot(dx, dy);
+    const mx = (X[a] + X[b]) / 2, my = (Y[a] + Y[b]) / 2, nx = (-dy / l) * probe, ny = (dx / l) * probe;
+    const left = inside(mx + nx, my + ny), right = inside(mx - nx, my - ny);
+    if (left === right) continue;
+    const [from, to] = left ? [a, b] : [b, a];
+    if (!next.has(from)) next.set(from, []);
+    next.get(from).push({ from, to, used: false });
+    count++;
+  }
+  // 4. walk with the solid on the left; where several outlines meet, keep to the same solid
+  for (const out of next.values()) for (const first of out) {
+    if (first.used) continue;
+    const pts = [];
+    let e = first, closed = false;
+    for (let i = 0; i <= count; i++) {
+      e.used = true;
+      pts.push([X[e.from], Y[e.from]]);
+      const back = Math.atan2(Y[e.from] - Y[e.to], X[e.from] - X[e.to]);
+      let best = null, turn = Infinity;
+      for (const f of next.get(e.to) ?? []) {
+        if (f.used && f !== first) continue;
+        let t = back - Math.atan2(Y[f.to] - Y[f.from], X[f.to] - X[f.from]);
+        while (t <= 1e-9) t += 2 * Math.PI;
+        if (t < turn) { turn = t; best = f; }
+      }
+      if (best === first) { closed = true; break; }
+      if (!best) { pts.push([X[e.to], Y[e.to]]); break; }
+      e = best;
+    }
+    // the points where a triangle or another wall cut a straight side
+    const flat = (i) => {
+      const a = pts[(i + pts.length - 1) % pts.length], b = pts[i], c = pts[(i + 1) % pts.length];
+      const l = Math.hypot(c[0] - a[0], c[1] - a[1]);
+      return l > 0 && Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / l < 0.02;
+    };
+    if (closed) for (let i = pts.length - 1; i >= 0 && pts.length > 3; i--) if (i < pts.length && flat(i)) pts.splice(i, 1);
+    if (closed && pts.length > 2) loops.push(pts);
+    else for (let i = 1; i < pts.length; i++) loose.push([...pts[i - 1], ...pts[i]]);
+  }
+  return { loops, loose };
 }
 
 // ---------------------------------------------------------------- the symbol of one mesh
@@ -832,7 +1134,7 @@ export function buildSymbol(mesh, options = {}) {
     };
     outlines = outlines.filter((o) => !cuts.some((c) => c.closed && o.points.every((p, i) => { const q = o.points[(i + 1) % o.points.length]; return near2(p, c) && near2([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], c); })));
   }
-  return { outlines: outlines.map(({ points }) => ({ points, closed: true })), lines, cuts, box: [x0, y0, x1, y1], z: [zmin, zmax], cut: cutZ, cell, notes };
+  return { outlines: outlines.map(({ points }) => ({ points, closed: true })), lines, cuts, box: [x0, y0, x1, y1], z: [zmin, zmax], cut: cutZ, cell, notes, map: options.keep_map ? { W, Hh, ox, oy, cell, H } : undefined };
 }
 
 // ---------------------------------------------------------------- the same shape, turned or mirrored
@@ -907,28 +1209,78 @@ export function asciiName(s, max = 31) {
 }
 export const LAYERS = { FN: 'A-FURN', DE: 'A-FURN', JN: 'A-FLOR-CASE', SN: 'A-FLOR-FIXT', EQ: 'A-EQPM', loose: 'A-FURN', tall: 'A-FLOR-CASE', cut: 'A-FURN-CUT' };
 
+// pieces of different families are never drawn as one symbol; a counter, a panel, a thing on a desk can be either
+const FAMILY = Object.fromEntries(Object.entries({
+  seat: ['chair', 'armchair', 'stool', 'bar_stool', 'sofa'], table: ['table', 'coffee_table', 'side_table', 'bar_table', 'workstation', 'table_top'],
+  storage: ['cabinet', 'tall_cabinet', 'wall_cabinet', 'pedestal', 'shelf'], bed: ['bed'], plant: ['plant'], rug: ['rug'], lamp: ['lamp'],
+}).flatMap(([family, kinds]) => kinds.map((k) => [k, family])));
+
 // ---------------------------------------------------------------- the whole job
+/** findCeiling, with the meshes of the few things whose name can mean a strip of light as well as a ceiling. */
+export async function lookUp(tree, fetch, options, geos = {}) {
+  const widths = new Map(), hidden = !!options.include_hidden;
+  let found = findCeiling(tree, options, widths);
+  // (what a board holds can ask again)
+  for (let turn = 0; turn < 5 && found.ask.length; turn++) {
+    for (const { def, t } of found.ask) {
+      if (widths.has(def)) continue;
+      const need = new Set();
+      collectDefs(tree, def, hidden, need);
+      const miss = [...need].filter((i) => !(i in geos) && tree.defs[i].nf + tree.defs[i].ne > 0);
+      if (miss.reduce((s, i) => s + tree.defs[i].nf, 0) > 200000) { widths.set(def, 0); continue; }
+      if (miss.length) Object.assign(geos, await fetch(miss));
+      widths.set(def, stripWidth(gather(tree, geos, def, t, hidden)));
+    }
+    found = findCeiling(tree, options, widths);
+  }
+  return found;
+}
 /**
  * tree: the result of plan_tree; fetch(defIndexes) -> { index: geo } reads the meshes (called for the definitions of one
  * representative piece per symbol, and of the pieces whose shape has to be compared).
- * Returns { symbols, instances, unnamed, skipped, holders, notes }.
+ * options.look (degrees): elevation symbols, seen along that direction. options.building: also the walls and doors.
+ * options.ceiling: the lights and other things on the ceiling instead of the furniture, seen from below, and the ceiling itself.
+ * Returns { symbols, instances, unnamed, building, ceiling, skipped, holders, notes }.
  */
 export async function planSymbols(tree, fetch, options = {}) {
-  const found = findItems(tree, options);
+  const above = !!options.ceiling;
+  const geos = {};
+  const found = above ? await lookUp(tree, fetch, options, geos) : findItems(tree, options);
+  if (above) {
+    if (options.building) found.building = findItems(tree, { z_from: options.z_from, cut_height: options.cut_height, include_hidden: options.include_hidden }).building;
+  } else if (options.building && (options.names?.length || options.tags?.length)) {
+    // names and tags choose the pieces; what the walls are does not depend on them
+    const ids = new Set(found.items.map((i) => i.id));
+    found.building = findItems(tree, { ...options, names: undefined, tags: undefined }).building.filter((p) => !ids.has(p.id));
+  }
   const o = found.options;
   const hidden = !!o.include_hidden;
   const layers = { ...LAYERS, ...(options.layers ?? {}) };
+  const labels = { ...(options.labels ?? {}) };
+  // elevation: the same work on the pieces turned so that the viewer looks down on them
+  let origin;
+  if (Number.isFinite(options.look)) {
+    origin = options.origin?.slice(0, 2);
+    if (!origin) {
+      const { right } = lookAlong(options.look);
+      const along = (b) => [0, 1, 2, 3].map((i) => b[i & 1 ? 3 : 0] * right[0] + b[i & 2 ? 4 : 1] * right[1]);
+      const left = found.items.length ? Math.min(...found.items.map((i) => Math.min(...along(i.box)))) : 0;
+      origin = [Math.round(left * right[0]), Math.round(left * right[1])];
+    }
+  }
+  const view = origin ? lookAlong(options.look, origin, o.z_from) : null;
   const notes = [];
-  const cutWorld = options.cut === false ? null : o.z_from + o.cut_height;
+  const cutWorld = options.cut === false || view || above ? null : o.z_from + o.cut_height;
   const stats = [];
 
   // 1. pieces that are the same definition in the same shape
   const groups = new Map();
   for (const it of found.items) {
-    const ps = pose(it.t);
+    const ps = pose(view ? mul(view.V, it.t) : it.t);
     const cutLocal = cutWorld !== null && it.box[5] > cutWorld + 1 && it.box[2] < cutWorld - 1 ? Math.round(cutWorld - ps.o[2]) : null;
-    const key = `${it.def}${it.own_only ? 'o' : ''}|${keyR(ps.R)}|${cutLocal ?? ''}`;
-    if (!groups.has(key)) groups.set(key, { def: it.def, own: !!it.own_only, R: ps.R, cutLocal, members: [] });
+    const fit = above ? fitting(it, o.codes) : null;
+    const key = `${it.def}${it.own_only ? 'o' : ''}|${keyR(ps.R)}|${cutLocal ?? ''}|${fit ? `${fit.kind}|${fit.tag}` : ''}`;
+    if (!groups.has(key)) groups.set(key, { def: it.def, own: !!it.own_only, R: ps.R, cutLocal, fit, members: [] });
     groups.get(key).members.push({ it, ps, q: null });
   }
   let list = [...groups.values()];
@@ -936,7 +1288,6 @@ export async function planSymbols(tree, fetch, options = {}) {
   for (const g of list) g.inv = invariants(g.own ? ownStats(tree.defs[g.def]) : subtreeStats(tree, g.def, stats, hidden), g.R);
 
   // 2. meshes
-  const geos = {};
   const maxFaces = options.max_faces ?? 3000000;
   let read = 0;
   const load = async (g) => {
@@ -967,7 +1318,7 @@ export async function planSymbols(tree, fetch, options = {}) {
       let ma = null;
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j];
-        if (done[j] || (a.def === b.def && a.own === b.own) || !sameInv(a.inv, b.inv)) continue;
+        if (done[j] || (a.def === b.def && a.own === b.own && !above) || !sameInv(a.inv, b.inv) || !sameFitting(a.fit, b.fit)) continue;
         if ((a.cutLocal === null) !== (b.cutLocal === null)) continue;
         if (!(await load(a)) || !(await load(b))) continue;
         ma = ma ?? meshOf(a);
@@ -976,6 +1327,7 @@ export async function planSymbols(tree, fetch, options = {}) {
         if (!q) continue;
         if (a.cutLocal !== null && Math.abs(b.cutLocal - q.d[2] - a.cutLocal) > 2) continue;
         for (const m of b.members) a.members.push({ ...m, q });
+        joinFitting(a.fit, b.fit);
         done[j] = 1;
       }
     }
@@ -983,10 +1335,9 @@ export async function planSymbols(tree, fetch, options = {}) {
   }
 
   // 4. one symbol per group
-  const taken = new Set();
-  const symbols = [], instances = [], unnamed = [];
+  const trim = !!view && options.trim_hidden !== false;
   list.sort((a, b) => b.members.length - a.members.length);
-  let serial = 0;
+  const drawn = [];
   for (const g of list) {
     const first = g.members[0].it;
     let sym;
@@ -995,59 +1346,447 @@ export async function planSymbols(tree, fetch, options = {}) {
       const b = boxOf(g.own ? d.ob : d.b, [...g.R, 0, 0, 0]);
       return { outlines: [{ points: [[b[0], b[1]], [b[3], b[1]], [b[3], b[4]], [b[0], b[4]]], closed: true }], lines: [], cuts: [], box: [b[0], b[1], b[3], b[4]], z: [b[2], b[5]], notes: [why] };
     };
-    if (await load(g)) {
+    const whole = await load(g);
+    if (whole) {
       try {
-        sym = buildSymbol(meshOf(g), { detail: options.detail, max_lines: options.max_lines, cutZ: g.cutLocal ?? undefined, merge_gap: options.merge_gap });
+        sym = buildSymbol(above ? upsideDown(meshOf(g)) : meshOf(g), { detail: options.detail, max_lines: options.max_lines, cutZ: g.cutLocal ?? undefined, merge_gap: options.merge_gap, keep_map: trim });
+        if (sym.map) sym.map = keepDepth(sym.map, sym.z[1]);
       } catch (e) {
         sym = rectangle(`could not be drawn (${e.message}): its bounding rectangle is used`);
       }
     } else sym = rectangle('too many faces to read: drawn as its bounding rectangle (raise max_faces)');
+    if (above && whole && sym.cell) sym.z = [-sym.z[1], -sym.z[0]];
     if (!sym.outlines.length && !sym.lines.length && !sym.cuts.length) { notes.push(`"${first.name || first.source_name || first.id}" has nothing to draw: left out`); continue; }
     const cx = Math.round((sym.box[0] + sym.box[2]) / 2), cy = Math.round((sym.box[1] + sym.box[3]) / 2);
-    const size = [Math.round(sym.box[2] - sym.box[0]), Math.round(sym.box[3] - sym.box[1]), Math.round(sym.z[1] - sym.z[0])];
-    // name: the tag reference and what the pieces are called, else the size
     const names = new Map();
     for (const m of g.members) if (m.it.named) names.set(m.it.name, (names.get(m.it.name) ?? 0) + 1);
     const code = first.code && o.codes.includes(first.code) ? first.code : null;
-    // what most of the pieces are called; else what their item tag says
+    // what most of the pieces are called; else what their item tag says. What the user calls it comes after the merging (6)
+    const given = [...new Set(g.members.flatMap((m) => [m.it.id, ...(m.it.ids ?? [])]).map((id) => labels[String(id)]).filter(Boolean))];
     const label = [...names.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? (code && first.tag ? first.tag : '');
-    const tall = (size[2] >= 1800 && Math.max(size[0], size[1]) >= 500) || first.kind === 'long';
-    const base = asciiName(label && !junkName(label) ? `${code && !fold(label).startsWith(fold(code)) ? `${code}_` : ''}${label}` : `${code ?? (tall ? 'JOIN' : 'ITEM')}_${size[0]}X${size[1]}X${size[2]}`, 26) || `ITEM_${++serial}`;
-    let name = base;
-    for (let n = 2; taken.has(name); n++) name = `${base}_${n}`;
-    taken.add(name);
+    drawn.push({
+      g, first, sym, cx, cy, code, label: label && !junkName(label) ? label : '', given, whole, borrowed: 0,
+      size: [Math.round(sym.box[2] - sym.box[0]), Math.round(sym.box[3] - sym.box[1]), Math.round(sym.z[1] - sym.z[0])],
+    });
+  }
+
+  // what a piece without a name probably is
+  const guessOf = (r) => {
+    if (r.guess === undefined) {
+      const up = pose(r.first.t);
+      const kind = above && (ceilingKindOfName(r.first.tag) ?? ceilingKindOfName(r.first.name));
+      if (above) r.guess = kind ? { kind, by: 'name' } : (ceilingKindOfSize(r.size, r.code) ? { kind: ceilingKindOfSize(r.size, r.code), by: 'shape' } : null);
+      else r.guess = r.whole ? guessPiece(partNames(tree, r.first, hidden), gather(tree, geos, r.g.def, [...up.R, 0, 0, 0], hidden, r.g.own), r.first.box[2] - o.z_from) ?? null : null;
+    }
+    return r.guess;
+  };
+  const familyOf = (r) => (r.family ??= above ? kindAbove(r) ?? 'any' : FAMILY[kindOfName(r.label) ?? guessOf(r)?.kind] ?? 'any');
+
+  // (a name that says nothing about lamps is no reason to take the thing for one because of its size)
+  const kindAbove = (r) => (CEILING_NAMES[r.g.fit.kind] ? r.g.fit.kind : null) ?? ceilingKindOfName(r.label) ?? (r.label && r.code !== 'LT' && guessOf(r)?.by === 'shape' ? null : guessOf(r)?.kind) ?? null;
+
+  // 5. symbols that differ by a few points only: the same piece, remodelled or exploded once; one block is enough
+  const tolerance = options.similar ?? 5;
+  if (tolerance > 0) {
+    let joined = 0;
+    for (let i = 0; i < drawn.length; i++) {
+      const a = drawn[i];
+      if (!a) continue;
+      for (let j = i + 1; j < drawn.length; j++) {
+        const b = drawn[j];
+        if (!b || a.code !== b.code || (a.label && b.label && fold(a.label) !== fold(b.label)) || !sameFitting(a.g.fit, b.g.fit)) continue;
+        if (a.given.length && b.given.length && a.given[0] !== b.given[0]) continue;
+        if (Math.abs(a.size[2] - b.size[2]) > tolerance || (a.sym.cuts.length > 0) !== (b.sym.cuts.length > 0)) continue;
+        const q = sameDrawing(a, b, Math.max(tolerance, 0.008 * Math.max(a.size[0], a.size[1])), !!view);
+        if (!q) continue;
+        // a cabinet and a table of one size look alike from above
+        const [fa, fb] = [familyOf(a), familyOf(b)];
+        if (fa !== fb && fa !== 'any' && fb !== 'any') continue;
+        const [na, nb] = [a.g.members.length, b.g.members.length];
+        for (const m of b.g.members) a.g.members.push({ ...m, near: { q, of: b } });
+        joinFitting(a.g.fit, b.g.fit);
+        if (fa === 'any') a.family = fb;
+        a.similar = (a.similar ?? 0) + nb;
+        if (!a.given.length) a.given = b.given;
+        if (a.label && !b.label) a.borrowed += nb;
+        else if (b.label && !a.label) { a.label = b.label; a.borrowed = na; } else a.borrowed += b.borrowed;
+        joined += b.g.members.length;
+        drawn[j] = null;
+      }
+    }
+    if (joined) notes.push(`${joined} pieces differ from another one by a few mm (${tolerance} mm, or 0.8% of the size) and share its symbol (similar=0 keeps them apart)`);
+  }
+
+  // 6. names, inserts
+  let symbols = [], instances = [], hiddenPieces;
+  const unnamed = [], shapes = new Map();
+  const vi = options.language === 'vi';
+  const suffix = view ? `_E${view.key}` : '';
+  let serial = 0;
+  const rows = drawn.filter(Boolean).sort((a, b) => b.g.members.length - a.g.members.length);
+  const unique = (base, taken) => { let n = base; for (let k = 2; taken.has(n); k++) n = `${base.slice(0, 31 - `_${k}`.length)}_${k}`; taken.add(n); return n; };
+  const blockName = (r, text) => `${asciiName(`${r.code && !fold(text).startsWith(fold(r.code)) ? `${r.code}_` : ''}${text}`, 26 - suffix.length) || `${r.code ?? 'ITEM'}_${++serial}`}${suffix}`;
+  // first the names without any label: the user may name a symbol by the name it had in the last answer
+  const before = new Set();
+  for (const r of rows) {
+    const { first, code } = r;
+    // the sizes of the piece itself, width x depth x height, also when it is seen from the side
+    const size = r.own = view ? sizeOnPlan(tree, first) : r.size;
+    r.tall = !above && ((size[2] >= 1800 && Math.max(size[0], size[1]) >= 500) || first.kind === 'long');
+    const by = `${size[0]}X${size[1]}X${size[2]}`;
+    // the name without a guess: it depends on the size only, so a drawing made earlier can be matched by it
+    r.neutral = asciiName(`${code ?? (r.tall ? 'JOIN' : 'ITEM')}_${by}`, 26) + suffix;
+    r.shown = !r.label && options.guess !== false ? guessOf(r) : null;
+    const what = r.shown ? `${code ? `${code}_` : ''}${(above ? CEILING_NAMES : PIECE_NAMES)[r.shown.kind][vi ? 'vi' : 'en']}` : code ?? (r.tall ? 'JOIN' : 'ITEM');
+    r.was = unique(r.label ? blockName(r, r.label) : `${asciiName(`${what}_${by}`, 26)}${suffix}`, before);
+  }
+  // (a label for the trimmed copy of a symbol, NAME_T1, is one for the symbol)
+  for (const k of Object.keys(labels)) {
+    const base = trim && !before.has(k) ? k.match(/^(.+)_T\d+$/)?.[1] : null;
+    const full = base && (before.has(base) ? base : k.length === 31 ? [...before].find((n) => n.startsWith(base)) : null);
+    if (full) { labels[full] ??= labels[k]; delete labels[k]; }
+  }
+  // then the labels: a symbol without one keeps its name whatever the others are called
+  for (const r of rows) r.call = r.given[0] ?? labels[r.was];
+  const taken = new Set(rows.filter((r) => !r.call).map((r) => r.was));
+  const known = new Set([...before, ...rows.flatMap((r) => r.g.members.flatMap((m) => [String(m.it.id), ...(m.it.ids ?? []).map(String)]))]);
+  const unused = Object.keys(labels).filter((k) => !known.has(k));
+  if (unused.length) notes.push(`labels not used, no piece has this id and no symbol this name: ${unused.slice(0, 10).join(', ')}${unused.length > 10 ? ` and ${unused.length - 10} more` : ''}`);
+  for (const r of rows) {
+    if (r.given.length > 1) notes.push(`the pieces of ${r.was} are one symbol but got several labels (${r.given.slice(0, 4).join(', ')}): the first one is used`);
+  }
+  for (const r of rows) {
+    const { g, first, sym, cx, cy, code, own: size, tall, neutral } = r;
+    const label = r.call || r.label;
+    const guess = label ? null : r.shown;
+    const name = r.call ? unique(blockName(r, r.call), taken) : r.was;
+    if (r.borrowed && !r.call) notes.push(`${r.borrowed} pieces without a name are drawn and named like "${label}" because they look the same (${name})`);
     const shift = (l, layer) => ({ type: 'polyline', points: l.points.map((p) => [Math.round((p[0] - cx) * 10) / 10, Math.round((p[1] - cy) * 10) / 10]), closed: !!l.closed, layer });
     const entities = [...sym.outlines.map((l) => shift(l, '0')), ...sym.lines.map((l) => shift(l, '0')), ...sym.cuts.map((l) => shift(l, layers.cut))];
-    const layer = layers[code] ?? (tall ? layers.tall : layers.loose);
+    const kind = above ? kindAbove(r) : undefined;
+    const layer = above ? ceilingLayer(kind, code, options.layers) : layers[code] ?? (tall ? layers.tall : layers.loose);
     symbols.push({
-      name, label: label || null, count: g.members.length, size, base: [0, 0], layer, tag: first.tag, cut_at: g.cutLocal !== null && sym.cut != null ? Math.round(sym.cut - sym.z[0]) : null,
-      outlines: sym.outlines.length, lines: sym.lines.length, cuts: sym.cuts.length, points: entities.reduce((s, e) => s + e.points.length, 0),
+      name, label: label || null, kind: kind ?? undefined, guess: label ? undefined : guess?.kind, neutral_name: !label && guess ? neutral : undefined, count: g.members.length, size, base: [0, 0], layer, tag: first.tag, cut_at: g.cutLocal !== null && sym.cut != null ? Math.round(sym.cut - sym.z[0]) : null,
+      outlines: sym.outlines.length, lines: sym.lines.length, cuts: sym.cuts.length, points: entities.reduce((n, e) => n + e.points.length, 0), similar: r.similar,
       notes: sym.notes.length ? sym.notes : undefined, entities,
     });
+    if (trim) shapes.set(name, { clear: seeThrough(r.label || first.tag), map: sym.map ? { ...sym.map, ox: sym.map.ox - cx, oy: sym.map.oy - cy } : null, thick: r.size[2] });
     for (const m of g.members) {
       // world = o + Rot(rot) M(mirror) (Q s),  Q s = Rot(q.rot) M(q.mirror) s + d
+      const c0 = Math.cos(m.ps.rot), s0 = Math.sin(m.ps.rot);
       let rot = m.ps.rot, mir = m.ps.mirror, off = [0, 0, 0];
       if (m.q) { off = m.q.d; rot = m.ps.rot + m.ps.mirror * m.q.rot; mir = m.ps.mirror * m.q.mirror; }
-      const c0 = Math.cos(m.ps.rot), s0 = Math.sin(m.ps.rot), c = Math.cos(rot), s = Math.sin(rot);
-      const ax = m.ps.o[0] + c0 * off[0] - s0 * m.ps.mirror * off[1] + c * cx - s * mir * cy;
-      const ay = m.ps.o[1] + s0 * off[0] + c0 * m.ps.mirror * off[1] + s * cx + c * mir * cy;
+      const own = m.near?.of ?? r; // the drawing this piece had before it was joined: its base point is where the piece stands
+      const c = Math.cos(rot), si = Math.sin(rot);
+      const ax = m.ps.o[0] + c0 * off[0] - s0 * m.ps.mirror * off[1] + c * own.cx - si * mir * own.cy;
+      const ay = m.ps.o[1] + s0 * off[0] + c0 * m.ps.mirror * off[1] + si * own.cx + c * mir * own.cy;
+      if (m.near) { rot += mir * m.near.q.rot; mir *= m.near.q.mirror; }
       let deg = ((rot * DEG) % 360 + 360) % 360;
       deg = Math.round(deg * 1000) / 1000;
       if (deg === 360) deg = 0;
       const inst = {
         symbol: name, at: [Math.round(ax * 10) / 10, Math.round(ay * 10) / 10], rotation: deg, scale: [1, mir], mirror: mir < 0,
-        z: Math.round(m.ps.o[2] + off[2] + sym.z[0]), layer: layers[m.it.code] && o.codes.includes(m.it.code) ? layers[m.it.code] : layer,
+        z: view ? Math.round(m.it.box[2]) : Math.round(m.ps.o[2] + off[2] + own.sym.z[0]), layer: !above && layers[m.it.code] && o.codes.includes(m.it.code) ? layers[m.it.code] : layer,
         tag: m.it.tag, size, id: m.it.id, source_name: m.it.source_name, path: m.it.path.filter(Boolean).join(' > '), found_by: m.it.kind,
       };
-      if (m.ps.tilted) inst.tilted = true;
+      if (view) { inst.depth = Math.round(view.depth(m.it.box)); inst.seen = [r.size[0], r.size[1]]; }
+      else if (m.ps.tilted) inst.tilted = true;
+      if (m.it.ids) inst.parts = m.it.ids;
+      if (m.near) inst.similar = true;
       instances.push(inst);
+      // a lamp as large as a tray (a loop of LED strip): where its outlines really run
+      if (above && Math.max(size[0], size[1]) > 1500) m.it.loops = entities.slice(0, sym.outlines.length).filter((e) => e.closed).map((e) => e.points.map(([x, y]) => { const w = (inst.rotation * Math.PI) / 180, v = y * inst.scale[1]; return [inst.at[0] + Math.cos(w) * x - Math.sin(w) * v, inst.at[1] + Math.sin(w) * x + Math.cos(w) * v]; }));
     }
-    if (!label || junkName(label)) unnamed.push({ symbol: name, count: g.members.length, size, tag: first.tag, ids: g.members.slice(0, 5).map((m) => m.it.id), path: first.path.filter(Boolean).join(' > ') || null });
+    if (!label) unnamed.push({ symbol: name, count: g.members.length, size, guess: guess ? guess.kind : null, guess_by: guess?.by, tag: first.tag, ids: g.members.slice(0, 5).map((m) => m.it.id), path: first.path.filter(Boolean).join(' > ') || null });
   }
+  // an elevation is drawn from the back to the front
+  if (view) instances.sort((a, b) => b.depth - a.depth);
+  if (trim && instances.length > 1) {
+    const t = trimHidden(symbols, instances, shapes);
+    ({ symbols, instances } = t);
+    for (const u of unnamed) if (!symbols.some((s) => s.name === u.symbol)) u.symbol = symbols.find((s) => s.of === u.symbol)?.name ?? u.symbol;
+    if (t.trimmed) notes.push(`${t.trimmed} pieces are partly hidden by others: their blocks (NAME_T1, ...) hold only the lines in sight (trim_hidden=false draws every piece whole)`);
+    if (t.hidden.length) { hiddenPieces = t.hidden; notes.push(`${t.hidden.length} pieces are wholly hidden by others and not drawn (hidden_pieces)`); }
+  }
+
+  // 7. walls, doors, glass
+  let building;
+  let ceiling;
+  if (above) {
+    ceiling = await drawCeiling(tree, found, load, geos, { layers: options.layers, hidden, items: found.items });
+    notes.push(...ceiling.notes);
+    delete ceiling.notes;
+    if (found.opened.length) notes.push(`${found.opened.length} groups on a light or equipment tag hold several pieces, drawn one by one here; interior_takeoff counts such a group as one: tag the pieces, not the group`);
+    if (found.skipped.low) notes.push('skipped.low: things without a name or a tag that hang lower than 2 m (pendant lamps? wall cabinets?). Name them, tag them LT, or pass their ids in entity_ids with items=as_given');
+    if (found.skipped.above && found.skipped.above >= found.items.length) notes.push(`${found.skipped.above} things lie above the floor of the next storey, or more than ${o.z_top} mm above z_from = ${o.z_from}: if they belong to this ceiling, give z_top (the height of the storey)`);
+  }
+  if (options.building && !view) building = await planBuilding(tree, found.building, load, geos, { cutZ: o.z_from + (o.cut_height ?? DEFAULTS.cut_height), z_from: o.z_from, hidden, layers, within: o.within });
   if (read) notes.push(`${read} faces read`);
-  if (tree.loose_faces) notes.push(`${tree.loose_faces} faces lie outside any group or component: they are not pieces`);
-  if (found.skipped.above && found.skipped.above >= found.items.length) notes.push(`${found.skipped.above} things start more than ${o.z_top} mm above z_from = ${o.z_from}: if the floor is not at that level, give z_from`);
-  return { symbols, instances, unnamed, skipped: found.skipped, holders: found.holders, notes, cut_height: cutWorld === null ? null : o.cut_height };
+  if (tree.loose_faces && !building && !above) notes.push(`${tree.loose_faces} faces lie outside any group or component: they are not pieces`);
+  if (!above && found.skipped.above && found.skipped.above >= found.items.length) notes.push(`${found.skipped.above} things start more than ${o.z_top} mm above z_from = ${o.z_from}: if the floor is not at that level, give z_from`);
+  return { symbols, instances, hidden_pieces: hiddenPieces, unnamed, building, ceiling, origin, skipped: found.skipped, holders: found.holders, notes, cut_height: cutWorld === null ? null : o.cut_height };
+}
+
+/** What a thing on the ceiling is, and its tag: things that differ in one of them never share a block, whatever they look like. */
+function fitting(it, codes) {
+  const coded = it.code && codes.includes(it.code);
+  const byName = ceilingKindOfName(it.name), byTag = ceilingKindOfName(it.tag);
+  return { kind: (byName === 'light' ? byTag ?? byName : byName ?? byTag) ?? (coded ? it.code : ''), tag: coded ? it.tag ?? '' : '' };
+}
+const sameFitting = (a, b) => !a || !b || ((a.kind === b.kind || !a.kind || !b.kind) && (a.tag === b.tag || !a.tag || !b.tag));
+const joinFitting = (a, b) => { if (a && b) { a.kind ||= b.kind; a.tag ||= b.tag; } };
+/** Glass screens hide nothing in an elevation; a cabinet with a glass front has a back, "vách tấm" is a board and "vách tắm" a shower screen. */
+function seeThrough(name) {
+  if (!name) return false;
+  const t = ` ${String(name).normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+  return (wordKind(name) === 'glass' && !kindOfName(name)) || / (vách|cabin|buồng) tắm | (vach|buong) tam kinh | cabin tam | tắm đứng /.test(t)
+    || (/ shower /.test(t) && / (screen|screens|glass|cabin|cubicle|enclosure|door|doors|panel|partition|stall|box) /.test(t));
+}
+
+/** width x depth x height of a piece in its own axes, for the name of a symbol seen from the side. */
+function sizeOnPlan(tree, it) {
+  const d = tree.defs[it.def], b = boxOf(it.own_only ? d.ob : d.b, [...pose(it.t).R, 0, 0, 0]);
+  return [b[3] - b[0], b[4] - b[1], b[5] - b[2]].map(Math.round);
+}
+
+/** The names found in a piece, the largest parts first, each with the share of the plan of the piece it covers. */
+function partNames(tree, it, hidden) {
+  const area = (b) => Math.max(1, b[3] - b[0]) * Math.max(1, b[4] - b[1]);
+  const all = area(it.box);
+  const out = [];
+  if (it.source_name) out.push({ name: it.source_name, share: 1 });
+  let left = 400;
+  (function walk(i, t, depth) {
+    for (const k of tree.defs[i].kids) {
+      if ((k.hid && !hidden) || left-- <= 0) continue;
+      const d = tree.defs[k.def];
+      if (!d?.b) continue;
+      const kt = mul(t, k.t);
+      const share = Math.min(1, area(boxOf(d.b, kt)) / all);
+      for (const n of [k.name, d.group ? '' : d.name]) if (n) out.push({ name: n, share });
+      if (depth < 4) walk(k.def, kt, depth + 1);
+    }
+  })(it.def, it.t, 0);
+  return out.sort((a, b) => b.share - a.share);
+}
+
+// ---------------------------------------------------------------- nearly the same drawing
+/** Points along the lines, one every `step`, and the segments themselves in a grid, for the distance of one to the other. */
+function strokes(lines, cx, cy, step) {
+  const pts = [], cells = new Map(), size = 60;
+  const cell = (i, j) => i * 67108864 + j;
+  const segs = [];
+  for (const l of lines) {
+    const n = l.points.length;
+    for (let i = 0; i < (l.closed ? n : n - 1); i++) {
+      const a = l.points[i], b = l.points[(i + 1) % n];
+      const ax = a[0] - cx, ay = a[1] - cy, bx = b[0] - cx, by = b[1] - cy;
+      const len = Math.hypot(bx - ax, by - ay), m = Math.max(1, Math.ceil(len / step));
+      for (let q = 0; q < m; q++) pts.push([ax + ((bx - ax) * (q + 0.5)) / m, ay + ((by - ay) * (q + 0.5)) / m]);
+      const id = segs.push([ax, ay, bx, by]) - 1;
+      const w = Math.max(1, Math.ceil(len / size));
+      let last = null;
+      for (let q = 0; q <= w; q++) {
+        const k = cell(Math.floor((ax + ((bx - ax) * q) / w) / size), Math.floor((ay + ((by - ay) * q) / w) / size));
+        if (k === last) continue;
+        last = k;
+        if (!cells.has(k)) cells.set(k, []);
+        cells.get(k).push(id);
+      }
+    }
+  }
+  const near = (x, y, tol) => {
+    const i = Math.floor(x / size), j = Math.floor(y / size);
+    for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) for (const id of cells.get(cell(i + di, j + dj)) ?? []) {
+      const [ax, ay, bx, by] = segs[id];
+      const dx = bx - ax, dy = by - ay, u = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1e-9)));
+      if (Math.hypot(x - ax - u * dx, y - ay - u * dy) <= tol) return true;
+    }
+    return false;
+  };
+  return { pts, near };
+}
+/**
+ * The turn (and mirror) that lays drawing a over drawing b within `tol` mm, about their base points, or null:
+ * b = Rot(rot) M(mirror) a. All of the lines have to fit; when the shortest ones were left out
+ * of both (max_lines), most of them.
+ * upright: elevations are not turned, only mirrored.
+ */
+function sameDrawing(a, b, tol, upright = false) {
+  const [aw, ad] = a.size, [bw, bd] = b.size;
+  const turns = [];
+  if (Math.abs(aw - bw) <= tol && Math.abs(ad - bd) <= tol) turns.push(...(upright ? [0] : [0, 2]));
+  if (!upright && Math.abs(aw - bd) <= tol && Math.abs(ad - bw) <= tol) turns.push(1, 3);
+  if (!turns.length) return null;
+  const step = Math.max(6, Math.max(aw, ad) / 80);
+  const own = (r) => (r.strokes ??= { edge: strokes([...r.sym.outlines, ...r.sym.cuts], r.cx, r.cy, step), inner: strokes(r.sym.lines, r.cx, r.cy, step) });
+  const A = own(a), B = own(b);
+  const lost = (from, to, f, most, t) => {
+    let miss = 0;
+    for (const p of from.pts) { const [x, y] = f(p); if (!to.near(x, y, t) && ++miss > most) return true; }
+    return false;
+  };
+  const short = (r) => r.sym.notes.some((n) => /short detail lines/.test(n));
+  const loose = short(a) && short(b) ? 0.15 : 0.02;
+  for (const mirror of [1, -1]) for (const q of turns) {
+    const c = [1, 0, -1, 0][q], s = [0, 1, 0, -1][q];
+    const fwd = ([x, y]) => [c * x - s * mirror * y, s * x + c * mirror * y];
+    const back = ([x, y]) => [c * x + s * y, mirror * (-s * x + c * y)];
+    if (lost(A.inner, B.inner, fwd, loose * (A.edge.pts.length + A.inner.pts.length), tol) || lost(B.inner, A.inner, back, loose * (B.edge.pts.length + B.inner.pts.length), tol)) continue;
+    if (lost(A.edge, B.edge, fwd, 0.01 * A.edge.pts.length, tol) || lost(B.edge, A.edge, back, 0.01 * B.edge.pts.length, tol)) continue;
+    return { rot: (q * Math.PI) / 2, mirror };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- looking at the pieces from the side
+/** Looking along `angle` (degrees from +X, counter-clockwise): x to the right, y up, z towards the viewer. */
+export function lookAlong(angle, origin = [0, 0], floor = 0) {
+  const a = angle / DEG;
+  const L = [Math.cos(a), Math.sin(a)].map((v) => (Math.abs(v) < 1e-12 ? 0 : v));
+  const right = [L[1], -L[0]];
+  const V = [right[0], 0, -L[0], right[1], 0, -L[1], 0, 1, 0, -(origin[0] * right[0] + origin[1] * right[1]), -floor, 0];
+  const deg = ((Math.round(angle) % 360) + 360) % 360;
+  return {
+    V, right, key: { 0: 'E', 90: 'N', 180: 'W', 270: 'S' }[deg] ?? String(deg),
+    // how far from the viewer the near side of a box is
+    depth: (b) => Math.min(...[0, 1, 2, 3].map((i) => b[i & 1 ? 3 : 0] * L[0] + b[i & 2 ? 4 : 1] * L[1])),
+  };
+}
+
+/** The smallest rectangle around points of the plan: { c, w, d, rot } with w >= d and rot (degrees, 0-180) the way w runs. */
+function smallestRect(points) {
+  const p = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const half = (list) => {
+    const out = [];
+    for (const q of list) {
+      while (out.length > 1) {
+        const [a, b] = [out[out.length - 2], out[out.length - 1]];
+        if ((b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0]) > 1e-6) break;
+        out.pop();
+      }
+      out.push(q);
+    }
+    return out.slice(0, -1);
+  };
+  const hull = [...half(p), ...half(p.reverse())];
+  let best = null;
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i], b = hull[(i + 1) % hull.length], l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (l < 1) continue;
+    const ux = (b[0] - a[0]) / l, uy = (b[1] - a[1]) / l;
+    let s0 = Infinity, s1 = -Infinity, t0 = Infinity, t1 = -Infinity;
+    for (const q of hull) { const s = q[0] * ux + q[1] * uy, t = q[1] * ux - q[0] * uy; s0 = Math.min(s0, s); s1 = Math.max(s1, s); t0 = Math.min(t0, t); t1 = Math.max(t1, t); }
+    const area = (s1 - s0) * (t1 - t0);
+    if (best && area > best.area * (1 - 1e-6)) continue;
+    const s = (s0 + s1) / 2, t = (t0 + t1) / 2, along = s1 - s0 >= t1 - t0;
+    let rot = Math.round((Math.atan2(uy, ux) * DEG + (along ? 0 : 90)) * 100) / 100;
+    rot = ((rot % 180) + 180) % 180;
+    best = { area, c: [s * ux - t * uy, s * uy + t * ux], w: Math.max(s1 - s0, t1 - t0), d: Math.min(s1 - s0, t1 - t0), rot: Math.round(rot * 100) / 100 };
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- walls, doors and glass, cut at the height of the plan
+/**
+ * The building around the pieces: what a horizontal cut at cutZ goes through, as polylines on wall / column / door / glass /
+ * stair layers in model coordinates, and the doors with their place, width and direction.
+ */
+export async function planBuilding(tree, parts, load, geos, o) {
+  const { cutZ, hidden } = o;
+  const layers = { wall: 'A-WALL', column: 'S-COLS', door: 'A-DOOR', glass: 'A-GLAZ', stair: 'A-FLOR-STRS', curtain: 'A-FURN', ...Object.fromEntries(Object.entries(o.layers ?? {}).filter(([k]) => ['wall', 'column', 'door', 'glass', 'stair', 'curtain'].includes(k))) };
+  const segs = { wall: [], column: [], door: [], glass: [], stair: [], curtain: [] };
+  const cutSolids = { wall: [], column: [] }; // the segments of each solid by itself
+  const openings = [];
+  let unread = 0;
+  const list = parts.slice();
+  if (tree.top && tree.top.ob) {
+    const def = tree.defs.length;
+    tree.defs.push({ ref: 0, name: '', group: true, kids: [], ...tree.top, b: tree.top.ob });
+    list.push({ id: null, def, t: ID, name: '', tag: null, code: null, box: tree.top.ob, own_only: true });
+  }
+  const inside = (b) => !o.within || (b[0] <= Math.max(o.within[0], o.within[2]) && b[3] >= Math.min(o.within[0], o.within[2]) && b[1] <= Math.max(o.within[1], o.within[3]) && b[4] >= Math.min(o.within[1], o.within[3]));
+  const crosses = (b) => b && b[2] < cutZ - 1 && b[5] > cutZ + 1 && inside(b);
+  const section = (def, t, kind) => {
+    const m = gather(tree, geos, def, t, hidden, true);
+    const into = cutSolids[kind] ? [] : segs[kind];
+    if (cutSolids[kind]) cutSolids[kind].push(into);
+    for (let q = 0; q < m.tris.length; q += 3) {
+      const hit = [];
+      for (let i = 0; i < 3; i++) {
+        const a = m.tris[q + i] * 3, b = m.tris[q + ((i + 1) % 3)] * 3;
+        const za = m.pts[a + 2] - cutZ - 0.01, zb = m.pts[b + 2] - cutZ - 0.01;
+        if (za * zb < 0) { const u = za / (za - zb); hit.push(m.pts[a] + u * (m.pts[b] - m.pts[a]), m.pts[a + 1] + u * (m.pts[b + 1] - m.pts[a + 1])); }
+      }
+      if (hit.length === 4) into.push(hit);
+    }
+  };
+  // the size of a door on the plan: the smallest rectangle around it, at whatever angle it stands or was drawn
+  const door = (i, t) => {
+    const box = boxOf(tree.defs[i].b, t), h = box[5] - box[2];
+    if (h < 1700 || h > 4200 || Math.max(box[3] - box[0], box[4] - box[1]) < 300 || Math.hypot(box[3] - box[0], box[4] - box[1]) > 4500) return null;
+    const m = gather(tree, geos, i, t, hidden, false);
+    const plan = [];
+    for (const q of m.tris) plan.push([m.pts[q * 3], m.pts[q * 3 + 1]]);
+    const r = smallestRect(plan);
+    if (!r || r.w < 450 || r.w > 2600 || r.d > 450) return null;
+    return { at: [Math.round(r.c[0] * 10) / 10, Math.round(r.c[1] * 10) / 10], rotation: r.rot, width: Math.round(r.w), thickness: Math.round(r.d), height: Math.round(h) };
+  };
+  for (const p of list) {
+    if (!crosses(p.box)) continue;
+    if (!(await load({ def: p.def, own: !!p.own_only }))) { unread++; continue; }
+    (function walk(i, t, name, tag, code, kind, inDoor, depth, own, id) {
+      const d = tree.defs[i];
+      if (!d?.b || depth > 40 || !crosses(boxOf(own ? d.ob : d.b, t))) return;
+      kind = buildingKind(name, tag, code) ?? kind;
+      if (kind === 'flat' || kind === 'reference') kind = depth ? 'wall' : null; // a slab does not reach the cut; what does is a wall on its tag
+      if (!kind) return;
+      if (kind === 'door' && !inDoor) {
+        const f = door(i, t);
+        // a sheet of glass next to the doors, on their tag
+        if (f && f.thickness <= 15 && buildingKind(name) !== 'door') kind = 'glass';
+        else if (f) { openings.push({ kind: 'door', id: id ?? p.id, name: name || null, ...f }); inDoor = true; }
+      }
+      if (d.nf) section(i, t, kind);
+      if (own) return;
+      for (const k of d.kids) {
+        if (k.hid && !hidden) continue;
+        const kd = tree.defs[k.def];
+        const own2 = k.tag && k.tag !== 'Untagged' && k.tag !== 'Layer0' ? k.tag : null;
+        walk(k.def, mul(t, k.t), k.name || (kd?.group ? '' : kd?.name) || '', own2, tagCode(own2), kind, inDoor, depth + 1, false, k.id);
+      }
+      // (its own name only: the walls of a group "Glass house" are walls)
+    })(p.def, p.t, (p.named ? p.name : p.source_name) || '', p.tag, p.code, 'wall', false, 0, !!p.own_only, p.id);
+  }
+  const entities = [];
+  const r1 = (v) => Math.round(v * 10) / 10;
+  for (const [kind, all] of Object.entries(segs)) {
+    let whole = [];
+    if (cutSolids[kind]) {
+      const { loops, loose } = unionOutlines(cutSolids[kind].filter((r) => r.length));
+      whole = loops.map((points) => ({ points, closed: true }));
+      all.push(...loose);
+    }
+    for (const l of [...whole, ...(all.length ? joinSegments(all) : [])]) {
+      if (lineLen(l.points, l.closed) < 20) continue;
+      const pts = dropCollinear(l.points, l.closed, 0.2).map((q) => [r1(q[0]), r1(q[1])]);
+      if (pts.length >= 2) entities.push({ type: 'polyline', kind, points: pts, closed: l.closed && pts.length > 2, layer: layers[kind] });
+    }
+  }
+  // the frame and the leaf of one door are one opening: its width, and that of the leaf
+  const doors = [];
+  for (const d of openings.sort((a, b) => b.width - a.width)) {
+    const a = d.rotation / DEG, c = Math.cos(a), s = Math.sin(a);
+    const same = doors.find((e) => {
+      const turn = Math.abs(e.rotation - d.rotation), dx = d.at[0] - e.at[0], dy = d.at[1] - e.at[1];
+      if (Math.min(turn, 180 - turn) > 5 || Math.abs(-dx * s + dy * c) > 250) return false;
+      return (e.width + d.width) / 2 - Math.abs(dx * c + dy * s) >= 0.5 * d.width;
+    });
+    if (same) { same.leaf = d.width; same.height = Math.max(same.height, d.height); same.thickness = Math.max(same.thickness, d.thickness); same.name ??= d.name; } else doors.push(d);
+  }
+  const lines = {};
+  for (const e of entities) lines[e.kind] = (lines[e.kind] ?? 0) + 1;
+  return { cut_at: cutZ, lines, openings: doors, entities, unread: unread || undefined };
 }
 
 // ---------------------------------------------------------------- DXF (R12: BLOCK + INSERT, read by every CAD program)
@@ -1063,8 +1802,14 @@ export function toDxf(result) {
   };
   for (const s of result.symbols) for (const e of s.entities) dxfLayer(e.layer);
   for (const i of result.instances) dxfLayer(i.layer);
+  const building = [...(result.building?.entities ?? []), ...(result.ceiling?.entities ?? [])];
+  for (const e of building) dxfLayer(e.layer);
+  // the height of each part of the ceiling, where there is room for the text
+  const heights = (result.ceiling?.levels ?? []).filter((l) => l.room >= 350);
+  if (heights.length) dxfLayer(result.ceiling.level_layer);
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const i of result.instances) { const r = Math.hypot(i.size[0], i.size[1]) / 2; x0 = Math.min(x0, i.at[0] - r); y0 = Math.min(y0, i.at[1] - r); x1 = Math.max(x1, i.at[0] + r); y1 = Math.max(y1, i.at[1] + r); }
+  for (const e of building) for (const p of e.points) { x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); }
   if (!Number.isFinite(x0)) x0 = y0 = x1 = y1 = 0;
   w(0, 'SECTION'); w(2, 'HEADER');
   w(9, '$ACADVER'); w(1, 'AC1009');
@@ -1094,6 +1839,10 @@ export function toDxf(result) {
   }
   w(0, 'ENDSEC');
   w(0, 'SECTION'); w(2, 'ENTITIES');
+  for (const e of building) poly(e);
+  for (const l of heights) {
+    w(0, 'TEXT'); w(8, dxfLayer(result.ceiling.level_layer)); w(10, n(l.at[0])); w(20, n(l.at[1])); w(30, 0); w(40, 150); w(1, `+${l.height}${l.height_max ? `...+${l.height_max}` : ''}`); w(72, 1); w(11, n(l.at[0])); w(21, n(l.at[1])); w(31, 0); w(73, 2);
+  }
   for (const i of result.instances) {
     w(0, 'INSERT'); w(8, dxfLayer(i.layer)); w(2, i.symbol); w(10, n(i.at[0])); w(20, n(i.at[1])); w(30, 0);
     w(41, i.scale[0]); w(42, i.scale[1]); w(43, 1); w(50, n(i.rotation));

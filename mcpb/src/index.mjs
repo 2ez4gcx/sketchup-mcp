@@ -13,9 +13,14 @@
  *  - stdout is reserved for the MCP protocol -> log to stderr.
  */
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { closeSync, createReadStream, existsSync, openSync, readdirSync } from 'node:fs';
 import { planRoom, ROOM_TYPES, STYLES } from './furnish.mjs';
-import { findItems, planSymbols, scopeTree, toDxf } from './plansymbols.mjs';
+import { findItems, lookUp, planSymbols, scopeTree, toDxf } from './plansymbols.mjs';
+import { compareBoq, readBoq, settingsChanged, settingsMark } from './boqcompare.mjs';
+import { drawPreview } from './planpreview.mjs';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,12 +41,17 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 //  - commands without an Undo step (undo, save/open/export file): may already have run, check first, do NOT use undo.
 const READ_ONLY_CMDS = new Set(['ping', 'model_info', 'list_tags', 'list_components', 'list_materials',
   'selection_info', 'plan_tree', 'plan_geometry', 'quantity_takeoff', 'measure_tags', 'check_model', 'check_design', 'screenshot', 'set_view', 'select_entities']);
-const NO_UNDO_CMDS = new Set(['undo', 'save_model', 'open_model', 'new_model', 'export_file', 'export_png', 'export_for_render']);
+const NO_UNDO_CMDS = new Set(['undo', 'save_model', 'open_model', 'new_model', 'export_file', 'export_png', 'export_for_render', 'export_web_walk']);
 
 function afterSendHint(cmd) {
   if (READ_ONLY_CMDS.has(cmd)) {
     return " This command does not modify the model and can be retried; for large models increase the timeout first " +
       "(Claude Desktop: Settings > Extensions > SketchUp MCP > Configure; other clients: the SKETCHUP_MCP_TIMEOUT environment variable).";
+  }
+  if (cmd === 'export_web_walk') {
+    return ' SketchUp keeps writing the model, but the page around it (index.html, app.js, walk.json) is not written after a timeout: ' +
+      'the folder is NOT complete, even when model/scene.gltf is there. Raise the timeout (Claude Desktop: Settings > Extensions > SketchUp MCP > ' +
+      'Configure; other clients: the SKETCHUP_MCP_TIMEOUT environment variable), wait for SketchUp, then export again with overwrite=true. Do not use undo.';
   }
   if (NO_UNDO_CMDS.has(cmd)) {
     return ` Command '${cmd}' MAY HAVE ALREADY RUN (SketchUp keeps working on it). Do NOT retry right away and do NOT use undo: ` +
@@ -352,7 +362,10 @@ const server = new McpServer(
       '12. Furniture for a 2D drawing (for example with AutoCAD MCP): plan_symbols gives one block per kind of piece and one ' +
         'insert per piece; do not write run_ruby code that cuts the model into loose lines. On a model you did not build, call ' +
         'it with list_only=true first, tell the user what was found, passed over and left without a name, then write the DXF ' +
-        'or JSON file. It only reads the model.',
+        'or JSON file. Names marked as a guess are guesses: show them, and pass corrections in labels. building=true adds walls, ' +
+        'columns, doors and glass; elevation_symbols gives the same pieces seen from one side. Both only read the model.',
+      '13. A model to show to someone without SketchUp: export_web_walk writes a web page to walk through. Anyone who opens ' +
+        'the page can download the model: say so before it is put on the internet.',
     ].join('\n'),
   },
 );
@@ -466,7 +479,7 @@ const CSV_TEXT = {
       'Wall area, one side (m²)', 'Sheet area, one side (m²)', 'Vertical faces (m²)', 'Length (m)', 'Width x height (m²)', 'Volume (m³)',
       'Gross (m²)', 'Deducted (m²)', 'Openings', 'Not deducted (m²)', 'Vertical parts / reveals (m²)', 'Items', 'Warnings'],
     unit: { m2: 'm²', m: 'm', pcs: 'pcs', m3: 'm³' },
-    total: 'Total', no_room: '(no room)', remark: 'Note',
+    total: 'Total', no_room: '(no room)', remark: 'Note', compare: ['Previous', 'Difference', 'Change (%)'], removed: 'No longer in the model.', added: 'New in the model.', was: 'Was: ', was_unit: 'Unit before: ', unread: 'The earlier quantity could not be read.',
     measure: { plan_area: 'floor/ceiling area', wall_area: 'wall area, one side', sheet_area: 'one side', side_area: 'vertical faces',
       length: 'length', elevation_area: 'width x height', count: 'count', volume: 'volume' },
     work: { gross: 'gross', openings: 'openings', kept: 'small openings not deducted', vertical: 'vertical parts', reveals: 'returns and reveals' },
@@ -477,7 +490,7 @@ const CSV_TEXT = {
       'Diện tích tường, một mặt (m²)', 'Diện tích tấm, một mặt (m²)', 'Tổng mặt đứng (m²)', 'Chiều dài (m)', 'Rộng x cao (m²)', 'Thể tích (m³)',
       'Tổng trước khi trừ (m²)', 'Đã trừ (m²)', 'Số ô mở', 'Không trừ (m²)', 'Mặt đứng / má cửa (m²)', 'Chi tiết', 'Cảnh báo'],
     unit: { m2: 'm²', m: 'md', pcs: 'cái', m3: 'm³' },
-    total: 'Tổng', no_room: '(chưa có phòng)', remark: 'Lưu ý',
+    total: 'Tổng', no_room: '(chưa có phòng)', remark: 'Lưu ý', compare: ['Lần trước', 'Chênh lệch', 'Thay đổi (%)'], removed: 'Không còn trong mô hình.', added: 'Mới có trong mô hình.', was: 'Trước là: ', was_unit: 'Đơn vị lần trước: ', unread: 'Không đọc được khối lượng lần trước.',
     measure: { plan_area: 'diện tích sàn/trần', wall_area: 'diện tích tường một mặt', sheet_area: 'diện tích một mặt',
       side_area: 'tổng mặt đứng', length: 'chiều dài', elevation_area: 'rộng x cao', count: 'đếm', volume: 'thể tích' },
     work: { gross: 'tổng', openings: 'ô mở', kept: 'ô mở nhỏ không trừ', vertical: 'mặt đứng', reveals: 'má cửa, cạnh quay' },
@@ -699,8 +712,8 @@ function boqRow(t, overrides, lang, o) {
 
 /** CSV text for Excel: UTF-8 with BOM, CRLF; semicolon format = ";" separator and decimal comma.
  *  With rooms: one column per room (quantity in the row's unit) after the total. The last line says the quantities come
- *  from software. */
-function boqCsv(rows, lang, format, rooms, footer, remarks = []) {
+ *  from software. compared (compareBoq): three more columns next to the quantity, and the lines that are gone. */
+function boqCsv(rows, lang, format, rooms, footer, remarks = [], compared = null) {
   const L = CSV_TEXT[lang];
   const sep = format === 'semicolon' ? ';' : ',';
   const dc = (v) => (format === 'semicolon' ? String(v).replace(/(\d)\.(\d)/g, '$1,$2') : String(v));
@@ -713,26 +726,40 @@ function boqCsv(rows, lang, format, rooms, footer, remarks = []) {
   const unit = (r) => cell(r.unit ? L.unit[r.unit] : '');
   const H = L.head;
   const lines = [];
+  const change = new Map((compared ? compared.changes : []).filter((c) => c.status !== 'removed').map((c) => [c.tag, c]));
+  const diff = (r) => {
+    if (!compared) return [];
+    const c = r.gone ?? change.get(r.tag);
+    if (!c) return [num(r.quantity), '0', '0'];
+    return [c.status === 'added' ? '' : num(c.before), num(c.difference), num(c.percent)];
+  };
+  const said = (r) => {
+    const c = compared && !r.gone ? change.get(r.tag) : null;
+    return [...(r.warnings || []), ...(r.gone ? [L.removed] : []), ...(c && c.status === 'added' ? [L.added] : []), ...(c && c.was_tag ? [`${L.was}${c.was_tag}.`] : []),
+      ...(c && c.status === 'unit_changed' ? [`${L.was_unit}${c.before_unit ? L.unit[c.before_unit] : '-'}.`] : []), ...(c && c.status === 'unreadable' ? [L.unread] : [])].join(' ');
+  };
+  const plus = compared ? L.compare : [];
+  const all = compared ? [...rows, ...compared.changes.filter((c) => c.status === 'removed').map((c) => ({ code: c.code, tag: c.tag, category: c.category, unit: c.unit, quantity: 0, gone: c }))] : rows;
   if (rooms) {
-    lines.push([H[0], H[1], H[2], H[4], L.total, ...rooms.map((rm) => rm || L.no_room), H[5], H[6], H[H.length - 1]].map(cell).join(sep));
-    for (const r of rows) {
-      lines.push([cell(r.code), cell(r.tag), cell(r.category), unit(r), num(r.quantity),
+    lines.push([H[0], H[1], H[2], H[4], L.total, ...plus, ...rooms.map((rm) => rm || L.no_room), H[5], H[6], H[H.length - 1]].map(cell).join(sep));
+    for (const r of all) {
+      lines.push([cell(r.code), cell(r.tag), cell(r.category), unit(r), num(r.quantity), ...diff(r),
         ...rooms.map((rm) => num(r.by_room ? r.by_room[rm || L.no_room] : null)),
-        cell(r.measured_as ? L.measure[r.measured_as] : ''), cell(dc(r.workings || '')), cell((r.warnings || []).join(' '))].join(sep));
+        cell(r.measured_as ? L.measure[r.measured_as] : ''), cell(dc(r.workings || '')), cell(said(r))].join(sep));
     }
   } else {
-    lines.push(H.map(cell).join(sep));
-    for (const r of rows) {
+    lines.push([...H.slice(0, 5), ...plus, ...H.slice(5)].map(cell).join(sep));
+    for (const r of all) {
       lines.push([
-        cell(r.code), cell(r.tag), cell(r.category), num(r.quantity), unit(r),
+        cell(r.code), cell(r.tag), cell(r.category), num(r.quantity), unit(r), ...diff(r),
         cell(r.measured_as ? L.measure[r.measured_as] : ''), cell(dc(r.workings || '')), num(r.count), num(r.plan_area_m2),
         num(r.wall_area_m2), num(r.sheet_area_m2), num(r.side_area_m2), num(r.length_m), num(r.elevation_area_m2), num(r.volume_m3),
         num(r.gross_m2), num(r.deducted_m2), num(r.openings), num(r.not_deducted_m2), num(r.vertical_m2 ?? r.reveals_m2),
-        cell(Object.entries(r.items || {}).map(([n, c]) => `${n} x${c}`).join('; ')), cell((r.warnings || []).join(' ')),
+        cell(Object.entries(r.items || {}).map(([n, c]) => `${n} x${c}`).join('; ')), cell(said(r)),
       ].join(sep));
     }
   }
-  const wide = (s) => [cell(s), ...Array((rooms ? rooms.length + 8 : H.length) - 1).fill('')].join(sep); // as wide as the table
+  const wide = (s) => [cell(s), ...Array((rooms ? rooms.length + 8 : H.length) + plus.length - 1).fill('')].join(sep); // as wide as the table
   for (const s of remarks) lines.push(wide(dc(`${L.remark}: ${s}`)));
   if (footer) lines.push(wide(footer));
   return BOM + lines.join('\r\n') + '\r\n';
@@ -788,7 +815,8 @@ server.registerTool('interior_takeoff', {
     'rooms add up to the row. RF reference tags are skipped. Warnings list geometry in no tagged object, parts that could ' +
     'not be measured, finishes drawn twice in the same place and doors standing in a wall that is not cut; checks compares ' +
     'floor and ceiling per room and what create_room built with what is measured now. detail=true lists the pieces behind ' +
-    'every row. csv_path also writes the table to a CSV file for Excel (with by_room: one column per room).',
+    'every row. csv_path also writes the table to a CSV file for Excel (with by_room: one column per room). compare_with = ' +
+    'the CSV of an earlier takeoff: what changed since (added, removed, increased, decreased lines), also in the new CSV.',
   inputSchema: {
     selection_only: z.boolean().default(false).describe('Only the selected objects (e.g. one room)'),
     include_hidden: z.boolean().default(false).describe('Also measure hidden objects and objects on hidden tags/folders (they are listed in warnings otherwise)'),
@@ -808,6 +836,7 @@ server.registerTool('interior_takeoff', {
     csv_format: z.enum(['comma', 'semicolon']).default('comma').describe(
       'semicolon = ";" separators and decimal commas, for Excel with Vietnamese/European regional settings'),
     overwrite: z.boolean().default(false).describe('Replace csv_path if it already exists'),
+    compare_with: opt(Str).describe('Absolute path of a CSV written by an earlier interior_takeoff (another day, or another version of the model): the result lists what changed since, per line and per room. Use the same rules and surfaces as then'),
   },
   // destructive: with overwrite=true it replaces an existing .csv file
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
@@ -822,6 +851,7 @@ server.registerTool('interior_takeoff', {
   };
   const D = o.decimals;
   const csvFile = csv_path ? await checkCsvPath(csv_path, overwrite) : null; // before measuring: fail fast
+  const earlier = args.compare_with ? await earlierBoq(args.compare_with) : null;
   // surfaces are worked out for the area and length categories only (a tag given an area unit by hand: for every tag)
   const areaOverride = Object.values(measures || {}).some((m) => AREA_MEASURES.has(m) || m === 'length');
   const r = (await call('measure_tags', {
@@ -942,14 +972,32 @@ server.registerTool('interior_takeoff', {
   for (const d of Array.isArray(r.duplicate_rooms) ? r.duplicate_rooms : []) {
     warnings.push(`${d.groups} room groups are named "${d.room}": their quantities are added together (give them different names to keep them apart).`);
   }
+  for (const d of Array.isArray(r.split_rooms) ? r.split_rooms : []) {
+    warnings.push(`${d.rooms.length} rooms in different places are named "${d.name}", kept apart as ${d.rooms.map((x) => `"${x.room}" (id ${x.id})`).join(', ')}: give each its own name.`);
+  }
   const capped = Array.isArray(r.capped) ? r.capped : [];
   if (capped.includes('walls') || capped.includes('doors')) {
     warnings.push('Very large model: doors and windows standing in walls that are not cut were looked for in the first ' +
       '5000 wall pieces and 2000 doors and windows only.');
   }
   if (capped.includes('pieces')) warnings.push('detail: only the first 300 pieces of a row are listed (the quantities include all of them).');
-  const software = L.software(VERSION);
+  const settings = {
+    surfaces, min_deduction_m2: o.minDed, decimals: D, selection_only, include_hidden, thin_ratio, max_thickness_mm,
+    measures: Object.entries(measures || {}).map(([k, v]) => `${k}:${v}`).sort().join(', '),
+  };
+  const software = `${L.software(VERSION)} ${settingsMark(settings)}`;
+  let compared = null;
+  if (earlier) {
+    compared = compareBoq(earlier.rows, rows, { noRoom: L.no_room });
+    const s = earlier.settings, differs = s ? settingsChanged(s, settings) : [];
+    if (earlier.unreadable.length) warnings.push(`Not a number in the earlier file, so not compared (${earlier.unreadable.length}): ${earlier.unreadable.slice(0, 10).join('; ')}.`);
+    if (differs.length) warnings.push(`The earlier takeoff was measured with ${differs.join(', ')}: part of the differences comes from that. Repeat this takeoff with the same settings.`);
+    else if (!s) warnings.push('The earlier file does not say how it was measured (it is older than version 1.10): the differences are right only when the same rules and surfaces were used.');
+    if (selection_only) warnings.push('Only the selection was measured: lines outside it show up as removed or decreased.');
+    if (by_room && !earlier.rooms.length) warnings.push('The earlier file has no rooms (by_room): the differences are per line only.');
+  }
   const out = {
+    ...(compared ? { compared_with: { path: earlier.path, lines: earlier.rows.length, ...compared } } : {}),
     rows, totals,
     ...(rooms ? { rooms: rooms.map((rm) => rm || L.no_room) } : {}),
     ...(warnings.length ? { warnings } : {}),
@@ -980,7 +1028,7 @@ server.registerTool('interior_takeoff', {
     try {
       await fs.mkdir(path.dirname(csvFile), { recursive: true });
       // 'wx' fails if the file appeared meanwhile, so it is never replaced without overwrite=true
-      await fs.writeFile(csvFile, boqCsv(rows, language, csv_format, rooms, software, [...warnings, ...checks]), { encoding: 'utf8', flag: overwrite ? 'w' : 'wx' });
+      await fs.writeFile(csvFile, boqCsv(rows, language, csv_format, rooms, software, [...warnings, ...checks], compared), { encoding: 'utf8', flag: overwrite ? 'w' : 'wx' });
       out.csv = { path: csvFile, rows: rows.length, format: csv_format, by_room: !!rooms };
     } catch (e) {
       // keep the bill of quantities: only the file could not be written
@@ -990,18 +1038,44 @@ server.registerTool('interior_takeoff', {
   return text(out);
 });
 
-/** Validated absolute .csv path (Windows: drive letter or UNC), checked before the takeoff runs. */
-async function checkCsvPath(csvPath, overwrite) {
+/** The table of an earlier takeoff (compare_with). */
+async function earlierBoq(file) {
+  const full = csvFullPath(file, 'compare_with');
+  let data;
+  try {
+    if ((await fs.stat(full)).size > 20e6) throw new Error('it is larger than 20 MB');
+    data = await fs.readFile(full);
+  } catch (e) {
+    throw new Error(`compare_with: ${full} cannot be read: ${e.code === 'ENOENT' ? 'there is no such file' : e.message}`);
+  }
+  // Excel saves "Unicode text" as UTF-16, and a plain CSV in the code page of Windows
+  const utf16 = data[0] === 0xff && data[1] === 0xfe;
+  const content = utf16 ? data.toString('utf16le') : data.toString('utf8');
+  if (!utf16 && content.includes('\ufffd')) throw new Error(`compare_with: the accents in ${full} are lost (saved by Excel as "CSV", not as "CSV UTF-8"): use the file interior_takeoff wrote.`);
+  try {
+    return { path: full, ...readBoq(content, CSV_TEXT) };
+  } catch (e) {
+    throw new Error(`compare_with: ${full}: ${e.message}`);
+  }
+}
+
+/** Validated absolute .csv path (Windows: drive letter or UNC). */
+function csvFullPath(csvPath, what) {
   const p = String(csvPath).trim();
   // Windows: a drive letter (D:/... or D:\...) or a UNC share (\\server\share\... or //server/share/...)
   const absolute = process.platform === 'win32'
     ? /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])/.test(p)
     : path.isAbsolute(p);
   if (!absolute) {
-    throw new Error(`csv_path must be an absolute path with a drive letter or a network share (e.g. D:/BOQ/takeoff.csv), got: ${p}`);
+    throw new Error(`${what} must be an absolute path with a drive letter or a network share (e.g. D:/BOQ/takeoff.csv), got: ${p}`);
   }
-  if (!/\.csv$/i.test(p)) throw new Error(`csv_path must end with .csv, got: ${p}`);
-  const full = path.resolve(p);
+  if (!/\.csv$/i.test(p)) throw new Error(`${what} must end with .csv, got: ${p}`);
+  return path.resolve(p);
+}
+
+/** The file to write, checked before the takeoff runs. */
+async function checkCsvPath(csvPath, overwrite) {
+  const full = csvFullPath(csvPath, 'csv_path');
   if (!overwrite && (await exists(full))) {
     throw new Error(`${full} already exists: ask the user before replacing it (overwrite=true), or choose another file name.`);
   }
@@ -1674,6 +1748,267 @@ server.registerTool('export_for_render', {
   return text(out);
 });
 
+// ---------------------------------------------------------------- web walk
+const WEB_FILES = ['index.html', 'walk.css', 'app.js', 'LICENSES.txt'];
+const WEB_MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json', '.gltf': 'model/gltf+json', '.bin': 'application/octet-stream', '.glb': 'model/gltf-binary',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8', '.mp4': 'video/mp4',
+};
+const r3 = (v) => Math.round(v * 1000) / 1000;
+/** SketchUp point or vector (Z up) to the axes of the web model (Y up); scale 0.001 turns mm into metres. */
+const suToWeb = (p, scale = 0.001) => [r3(p[0] * scale), r3(p[2] * scale), r3(-p[1] * scale)];
+const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+/** The built viewer: next to the bundled server, or dist/webwalk when running from source. */
+async function viewerDir() {
+  for (const dir of [path.join(HERE, 'webwalk'), path.join(HERE, '..', 'dist', 'webwalk')]) {
+    try {
+      await fs.access(path.join(dir, 'app.js'));
+      return dir;
+    } catch { /* try the next place */ }
+  }
+  throw new Error('The web viewer files are missing from this build (from source: run "node scripts/build-viewer.mjs" in mcpb).');
+}
+
+/** walk.json: what the viewer needs besides the model, in metres and the axes of the glTF file. */
+function walkConfig(r, a) {
+  const stats = r.stats || {};
+  const stops = (r.cameras || []).filter((c) => c.perspective !== false && Array.isArray(c.eye) && Array.isArray(c.target))
+    .map((c) => ({ name: c.name, pos: suToWeb(c.eye), target: suToWeb(c.target), fov: c.fov ?? null }));
+  const rooms = (r.rooms || []).map((room) => {
+    const lo = suToWeb(room.min);
+    const hi = suToWeb(room.max);
+    return { name: room.name, level: room.level ?? null, min: [lo[0], lo[1], hi[2]], max: [hi[0], hi[1], lo[2]] };
+  });
+  const title = (a.title || r.title || '').trim() || 'Web walk';
+  const language = a.language ?? (looksVietnamese([title, ...stops.map((s) => s.name), ...rooms.map((x) => x.name)]) ? 'vi' : 'en');
+  return {
+    title, language, generator: `SketchUp MCP ${VERSION}`, units: 'm', up: 'Y', eye_height: 1.6,
+    bounds: { min: stats.min_m, max: stats.max_m },
+    stops, rooms,
+    lights: (r.lights || []).map((l) => ({ name: l.name, room: l.room ?? null, pos: suToWeb([l.center[0], l.center[1], l.bottom]) })),
+    sun: Array.isArray(r.sun) ? { dir: suToWeb(r.sun, 1), north_angle: r.north_angle ?? 0 } : null,
+    lightmap: stats.lightmap ?? null,
+  };
+}
+
+/** Figures that will make the page slow or heavy, as sentences for the user. */
+function webWalkWarnings(r, cfg) {
+  const s = r.stats || {};
+  const out = [];
+  if (s.triangles_drawn > 1_500_000) out.push(`${s.triangles_drawn} triangles are drawn: more than about 1.5 million is slow on a laptop and too much for a phone (aim under 200 000 for phones).`);
+  else if (s.triangles_drawn > 200_000) out.push(`${s.triangles_drawn} triangles are drawn: fine on a computer, heavy for a phone (aim under 200 000).`);
+  if (s.draw_calls > 300) out.push(`${s.draw_calls} draw calls (one per material, plus one per repeated component): more than about 300 is slow; fewer materials help.`);
+  if (s.largest_texture_px > 2048) out.push(`The largest texture is ${s.largest_texture_px} px: more than 2048 px wastes memory and download; resize it in SketchUp.`);
+  if (s.texture_bytes + s.bin_bytes > 40 * 1024 * 1024) out.push(`The model and its textures take ${Math.round((s.texture_bytes + s.bin_bytes) / 1048576)} MB to download.`);
+  for (const h of r.heavy_components || []) {
+    if (h.triangles * h.placements >= 100_000) out.push(`Component "${h.component}": ${h.triangles} triangles × ${h.placements} placements.`);
+  }
+  if (!cfg.stops.length) out.push('No scene with a perspective camera: the visitor starts in the middle of the model. Add scenes at eye level for a list of views.');
+  if (Array.isArray(r.missing_scenes) && r.missing_scenes.length) out.push(`Scenes not found: ${r.missing_scenes.join(', ')}.`);
+  return out;
+}
+
+// Local previews of exported folders: one small static server per folder on 127.0.0.1, alive while this server runs.
+const previews = new Map();
+async function previewUrl(dir) {
+  const root = path.resolve(dir);
+  if (previews.has(root)) return previews.get(root).url;
+  const srv = http.createServer((req, res) => {
+    let rel;
+    try {
+      rel = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    } catch {
+      rel = null;
+    }
+    const file = rel === null ? null : path.resolve(root, `.${rel.endsWith('/') ? `${rel}index.html` : rel}`);
+    // only this computer's own address: a page of another site must not reach the model through a name that points here
+    const host = req.headers.host === `127.0.0.1:${srv.address()?.port}` || req.headers.host === `localhost:${srv.address()?.port}`;
+    if (!host || !file || file.includes('\0') || (file !== root && !file.startsWith(root + path.sep)) || !['GET', 'HEAD'].includes(req.method)) {
+      res.writeHead(403).end();
+      return;
+    }
+    const stream = createReadStream(file);
+    stream.on('open', () => {
+      res.writeHead(200, { 'Content-Type': WEB_MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
+      if (req.method === 'HEAD') {
+        res.end();
+        stream.destroy();
+      } else {
+        stream.pipe(res);
+      }
+    });
+    stream.on('error', () => {
+      if (!res.headersSent) res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', resolve);
+  });
+  srv.unref();
+  const url = `http://127.0.0.1:${srv.address().port}/`;
+  previews.set(root, { srv, url });
+  return url;
+}
+
+/** blender.exe: the path in the extension settings, the BLENDER variable, the usual install folders (newest first), else nothing. */
+function findBlender() {
+  const env = envValue('SKETCHUP_MCP_BLENDER') ?? envValue('BLENDER');
+  if (env) return existsSync(env) ? env : null;
+  const exe = process.platform === 'win32' ? 'blender.exe' : 'blender';
+  const roots = process.platform === 'win32'
+    ? [path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Blender'), path.join(process.env.ProgramFiles ?? 'C:/Program Files', 'Blender Foundation')]
+    : process.platform === 'darwin' ? ['/Applications'] : ['/usr/bin', '/usr/local/bin', '/snap/bin'];
+  for (const root of roots) {
+    let names;
+    try {
+      names = readdirSync(root).sort().reverse();
+    } catch {
+      continue;
+    }
+    for (const name of ['', ...names]) {
+      const candidate = process.platform === 'darwin' ? path.join(root, name, 'Contents', 'MacOS', 'Blender') : path.join(root, name, exe);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+const bakes = new Map(); // folder -> the Blender process baking it
+function stopBake(dir) {
+  const child = bakes.get(path.resolve(dir));
+  bakes.delete(path.resolve(dir));
+  if (child && child.exitCode === null) child.kill();
+}
+
+/** Starts bake/bake_lighting.py in Blender, in the background, and waits up to bake_wait seconds for it to finish. */
+async function startBake(dir, assets, a) {
+  const bakeDir = path.join(dir, 'bake');
+  await fs.mkdir(bakeDir, { recursive: true });
+  const script = path.join(bakeDir, 'bake_lighting.py');
+  await fs.copyFile(path.join(assets, 'bake_lighting.py'), script);
+  const args = ['-b', '-P', script, '--', '--samples', String(a.bake_samples)];
+  const blender = findBlender();
+  const log = path.join(bakeDir, 'bake.log');
+  const quote = (x) => (x.includes(' ') ? `"${x}"` : x);
+  const out = { script, log, command: [blender ?? 'blender', ...args].map(quote).join(' ') };
+  if (!blender) {
+    return { ...out, state: 'blender_not_found', note: 'Blender was not found. Install Blender 3.6+, or give the path of blender.exe (Claude Desktop: Settings > Extensions > SketchUp MCP > Configure; other clients: the BLENDER environment variable). ' +
+      'The page works without baked light; run the command to bake it.' };
+  }
+  const fd = openSync(log, 'w');
+  const child = spawn(blender, args, { cwd: dir, detached: true, windowsHide: true, stdio: ['ignore', fd, fd] });
+  closeSync(fd);
+  bakes.set(path.resolve(dir), child);
+  const ended = new Promise((resolve) => {
+    child.once('exit', (code) => { if (bakes.get(path.resolve(dir)) === child) bakes.delete(path.resolve(dir)); resolve(code ?? -1); });
+    child.once('error', () => resolve(-1));
+  });
+  child.unref();
+  const code = await Promise.race([ended, new Promise((resolve) => { setTimeout(() => resolve(null), a.bake_wait * 1000); })]);
+  const info = path.join(dir, 'model', 'lightmap.json');
+  if (code === null) {
+    return { ...out, state: 'running', note: `Blender is still baking (it goes on after this answer). It is finished when ${info} exists; ` +
+      'the last line of the log then starts with WEBWALK_BAKE done. Reload the page after that.' };
+  }
+  if (existsSync(info)) return { ...out, state: 'done', result: JSON.parse(await fs.readFile(info, 'utf8')) };
+  const tail = (await fs.readFile(log, 'utf8').catch(() => '')).split('\n').map((l) => l.trim())
+    .filter((l) => l && !l.includes('Synchronizing object')).slice(-8);
+  return { ...out, state: 'failed', exit_code: code, log_tail: tail };
+}
+
+server.registerTool('export_web_walk', {
+  description:
+    'Export the visible model as a web page the visitor walks through in first person (three.js, WebGL 2): a self-contained ' +
+    'static folder with index.html, app.js, walk.css, LICENSES.txt, README.txt, model/scene.gltf + scene.bin + tex/ (metres, ' +
+    'Y up, geometry merged by material, repeated components instanced, inherited materials kept) and model/walk.json (the ' +
+    'perspective scenes as a list of views, rooms, LT lights, sun). The visitor collides with every surface; doors (tag DR, a ' +
+    'tag or name with door / cửa, or an upright panel of the size of a door with a floor on both sides) open and close: E, ' +
+    'click or tap. Desktop: mouse + W A S D, touch: a joystick. Lighting is direct light only (sun, sky, the ' +
+    'nearest LT fittings) unless bake=true: then every face gets its place in one lightmap atlas (repeated components are ' +
+    'no longer instanced) and Blender (3.6+, found on this computer, or its path in the extension settings or the BLENDER variable) bakes sun, sky and ' +
+    'the LT fittings with Cycles into model/lightmap.jpg, in the background: soft shadows and bounced light, close to a ' +
+    'render; the bake takes minutes (state running: tell the user, check model/lightmap.json later). Faces must look out ' +
+    'of their solids (the front side is the lit one). The model is not changed. The folder must be served over http (any static host); ' +
+    'preview=true serves it on 127.0.0.1 while this server runs and returns the address. Report stats and warnings to the user.',
+  inputSchema: {
+    folder: Str.refine((v) => (process.platform === 'win32' ? /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])/.test(v.trim())
+      : path.isAbsolute(v)), 'give a full path with a drive letter or a network share, e.g. "D:/Web/Showroom"')
+      .describe('Output folder, a full path, e.g. "D:/Web/Showroom" (created if missing)'),
+    title: opt(Str).describe('Page title; default the model name'),
+    language: opt(z.enum(['en', 'vi'])).describe('Language of the page controls; default from the names in the model'),
+    scenes: opt(jsonish(z.array(Str))).describe('Only these scenes as views, in this order of the model; default every perspective scene'),
+    current_view: z.boolean().default(false).describe('Also a view for the current camera'),
+    instancing: z.boolean().default(true).describe('Write a component placed 4 times or more once and instance it'),
+    bake: z.boolean().default(false).describe('Bake the lighting with Blender Cycles into a lightmap (needs Blender; takes minutes)'),
+    lightmap_size: z.union([z.literal(1024), z.literal(2048), z.literal(4096), z.literal(8192)]).default(4096)
+      .describe('Lightmap atlas size in px (bake=true); 2048 for phones, 8192 for large models'),
+    bake_samples: z.number().int().min(4).max(4096).default(64).describe('Cycles samples of the bake'),
+    bake_wait: z.number().min(0).max(100).default(60).describe('Seconds to wait for the bake before answering (it goes on in the background)'),
+    preview: z.boolean().default(false).describe('Serve the folder on 127.0.0.1 and return the address'),
+    overwrite: z.boolean().default(false).describe('Replace an earlier export in this folder (ask the user first)'),
+  },
+  annotations: DESTRUCTIVE,
+}, async (a) => {
+  const assets = await viewerDir();
+  if (!a.overwrite) {
+    for (const f of [...WEB_FILES, 'README.txt', 'model/walk.json', 'model/scene.gltf']) {
+      if (await exists(path.join(a.folder, f))) {
+        throw new Error(`${path.join(a.folder, f)} already exists: ask the user, then call again with overwrite=true, or give another (empty) folder.`);
+      }
+    }
+  }
+  const r = (await call('export_web_walk', {
+    folder: a.folder, scenes: a.scenes, current_view: a.current_view, instancing: a.instancing, overwrite: a.overwrite,
+    ...(a.bake ? { lightmap: true, lightmap_size: a.lightmap_size } : {}),
+  })) || {};
+  const dir = r.folder || a.folder;
+  // A lightmap of an earlier export belongs to other coordinates: never leave it next to the new model, and do not let a
+  // bake that still runs write one (bake_lighting.py also compares export_id before it writes).
+  stopBake(dir);
+  const cfg = { ...walkConfig(r, a), export_id: randomUUID() };
+  await fs.writeFile(path.join(dir, 'model', 'walk.json'), JSON.stringify(cfg), 'utf8');
+  for (const f of ['lightmap.json', 'lightmap.jpg']) await fs.rm(path.join(dir, 'model', f), { force: true });
+  for (const f of WEB_FILES) {
+    if (f === 'index.html') {
+      const html = (await fs.readFile(path.join(assets, f), 'utf8'))
+        .replaceAll('{{TITLE}}', escapeHtml(cfg.title)).replaceAll('{{LANG}}', cfg.language).replaceAll('{{VERSION}}', VERSION);
+      await fs.writeFile(path.join(dir, f), html, 'utf8');
+    } else {
+      await fs.copyFile(path.join(assets, f), path.join(dir, f));
+    }
+  }
+  await fs.writeFile(path.join(dir, 'README.txt'), [
+    `${cfg.title} - web walk made with SketchUp MCP ${VERSION}`,
+    '',
+    'This folder is a complete static web page. Upload all of it to any web host and open index.html there.',
+    'It does not work when index.html is opened straight from the disk: browsers only load the model over http.',
+    'To look at it on this computer, run a static server in this folder, for example:  npx serve .',
+    '',
+    'Anyone who can open the page can download the model (model/scene.gltf, scene.bin, tex/).',
+    'Controls: click to look, W A S D or arrows to walk, Shift to run, Space to jump, E to open a door, V to see yourself, F to fly;',
+    'on a phone, the left thumb walks, the right side looks, a tap opens a door.',
+    'Libraries and their licences: LICENSES.txt.',
+    '',
+  ].join('\r\n'), 'utf8');
+  const out = {
+    folder: dir, open: path.join(dir, 'index.html'), title: cfg.title, language: cfg.language,
+    views: cfg.stops.map((s) => s.name), rooms: cfg.rooms.length, lights: cfg.lights.length,
+    stats: r.stats, heavy_components: r.heavy_components, warnings: webWalkWarnings(r, cfg),
+    notes: ['The page must be served over http (a static host, or preview=true): it does not load from file://.',
+      'Lighting is direct only (sun, sky, nearest LT fittings); interiors look flatter than a render until lighting is baked.'],
+  };
+  if (a.bake) {
+    out.bake = await startBake(dir, assets, a);
+    out.notes[1] = 'Baked lighting: sun, sky and LT fittings as set in bake/bake_lighting.py (--sun, --sky, --lamp); run it again with other values to relight.';
+  }
+  if (a.preview) out.preview_url = await previewUrl(dir);
+  return text(out);
+});
+
 // ---------------------------------------------------------------- modelling
 bridgeTool('create_box',
   'Create a rectangular box (group). width along X, depth along Y, height along Z, in mm.\n' +
@@ -1882,6 +2217,36 @@ bridgeTool('new_model',
 // ---------------------------------------------------------------- furniture as 2D plan symbols
 const PlanPath = (what) => opt(Str).describe(`${what} (absolute path, e.g. D:/Export/furniture.${what.startsWith('DXF') ? 'dxf' : 'json'})`);
 const StrList = jsonish(z.array(Str));
+// what plan_symbols and elevation_symbols share
+const pieceArgs = {
+  entity_ids: opt(Ids).describe('Look only inside these groups/components'),
+  selection: z.boolean().default(false).describe('Look only inside the current selection'),
+  within: opt(jsonish(z.array(z.number()).length(4))).describe('Only the pieces whose centre lies in this rectangle of the plan [x0, y0, x1, y1] (mm): one room'),
+  items: z.enum(['auto', 'as_given']).default('auto').describe('as_given: each entity given (entity_ids or selection) is one piece'),
+  names: opt(StrList).describe('Only the groups/components whose name contains one of these texts are pieces (accents and case do not count)'),
+  tags: opt(StrList).describe('Only the groups/components on a tag containing one of these texts are pieces'),
+  codes: opt(StrList).describe('Tag codes that mark a piece (default FN, JN, SN, EQ, DE; for the ceiling LT, EQ)'),
+  exclude_names: opt(StrList).describe('Whole words: a group/component with one of them in its name is passed over. The building is always passed over: tags and names with a building code (EX-01, WN-02...), and things named or tagged wall, door, window, column, floor, ceiling, beam, stair (English or Vietnamese) and shaped like one; skipped.excluded lists them'),
+  depth: opt(z.number().int().min(0).max(12)).describe('Take the pieces at this nesting depth (0 = top level) instead of guessing'),
+  min_size: opt(z.number().positive()).describe('Smaller things are passed over (default 150 mm; for the ceiling 40)'),
+  max_size: opt(z.number().positive()).describe('A group longer than this on plan is opened and its children looked at (default 3200 mm)'),
+  z_from: z.number().default(0).describe('Level of the floor (mm)'),
+  labels: opt(jsonish(z.record(Str, Str))).describe('Names for the blocks, by the id of any of its pieces or by the symbol name of an earlier answer: {"12345": "Meeting chair", "ITEM_600X600X450": "Pouf"}. The model is not changed'),
+  guess_names: z.boolean().default(true).describe('Pieces without a name get one from the names inside them or from their shape (CHAIR_506X465X772); each is marked as a guess. false: ITEM_...'),
+  language: opt(z.enum(['en', 'vi'])).describe('Language of the guessed names (default: that of the tags and names in the model)'),
+  similar: opt(z.number().min(0).max(100)).describe('Symbols whose lines differ by this many mm or less become one (default 5; 0: only the same shape)'),
+  detail: z.enum(['outline', 'normal', 'fine']).default('normal').describe('outline: outlines only; fine: more and shorter lines'),
+  max_lines: opt(z.number().int().min(0).max(5000)).describe('Most detail lines kept in one symbol, the longest first (normal 120, fine 600)'),
+  merge_gap: opt(z.number().min(0)).describe('Parts of one piece closer than this get one outline, e.g. the slats of a screen (default: only when a piece has more than 24 outlines)'),
+  match_geometry: z.boolean().default(true).describe('Compare the shape of separate groups, so copies that are no longer one definition share a symbol'),
+  include_hidden: z.boolean().default(false),
+  max_faces: opt(z.number().int().positive()).describe('Most faces read from the model (default 3,000,000); pieces beyond it are drawn as rectangles'),
+  list_only: z.boolean().default(false),
+  preview: z.boolean().default(true).describe('Also return a picture of the result; the number on a piece is the "no" of its symbol'),
+  dxf_path: PlanPath('DXF file to write'),
+  json_path: PlanPath('JSON file to write'),
+  overwrite: Overwrite,
+};
 
 server.registerTool('plan_symbols', {
   description:
@@ -1889,47 +2254,77 @@ server.registerTool('plan_symbols', {
     'piece, instead of loose lines. Reads the model only: nothing in SketchUp is changed, so it is safe on a model someone else built. ' +
     'Works without tags or names: a piece is the first group or component, going down from the top, that carries an item tag ' +
     '(FN, JN, SN, EQ, DE), that you name (names, tags, entity_ids, selection), or that has the size of a piece of furniture and ' +
-    'does not hold several pieces; a chair made of groups named after materials is one piece. The same component, and the same ' +
-    'shape in separate groups (also turned or mirrored), become one symbol. Each symbol is the top view of the piece in its own ' +
+    'does not hold several pieces; a chair made of groups named after materials is one piece. The same component, the same ' +
+    'shape in separate groups (also turned or mirrored), and shapes that differ by a few mm become one symbol. Each symbol is the top view of the piece in its own ' +
     'axes: the real outline (not a bounding box), the edges seen from above, and, for a piece higher than cut_height, the cut ' +
-    'lines on their own layer. Result: symbols (name, size W x D x H, count), unnamed (pieces without a name or a tag, for the ' +
-    'user to name), skipped and holders (what was passed over and what was opened, to adjust min_size, max_size, depth, names). ' +
+    'lines on their own layer. building=true adds the walls, columns, doors and glass of the model, cut at cut_height, and the list of the doors. ' +
+    'Result: a picture, symbols (no, name, size W x D x H, count), unnamed (pieces without a name or a tag, with the guess of what they are, for the ' +
+    'user to check: labels), skipped and holders (what was passed over and what was opened, to adjust min_size, max_size, depth, names). ' +
     'dxf_path writes a DXF with one BLOCK per symbol and one INSERT per piece (AutoCAD MCP: import_drawing with explode=false); ' +
     'json_path writes the symbols as entities {type: "polyline", points, closed, layer} relative to the base point and the ' +
     'inserts {symbol, at, rotation, scale, layer} (AutoCAD MCP: insert_plan_symbols {json_path} where it has that tool, else ' +
     'define_block, then draw_entities type=block with the scale as given: [1, -1] is a mirrored piece). list_only=true ' +
-    'lists the pieces found without reading any mesh: use it first on a large model. Units mm, Y up, angles in degrees ' +
-    'counter-clockwise.',
+    'lists the pieces found without reading any mesh: use it first on a large model. A second call on an unchanged model is fast. ' +
+    'ceiling=true gives the reflected ceiling plan instead: the lights, air grilles, sprinklers, detectors and other things on the ceiling as blocks ' +
+    'with their numbers, the outlines and steps of the ceiling, and the height of each part of it (ceiling.levels). ' +
+    'Units mm, Y up, angles in degrees counter-clockwise.',
   inputSchema: {
-    entity_ids: opt(Ids).describe('Look only inside these groups/components'),
-    selection: z.boolean().default(false).describe('Look only inside the current selection'),
-    items: z.enum(['auto', 'as_given']).default('auto').describe('as_given: each entity given (entity_ids or selection) is one piece'),
-    names: opt(StrList).describe('Only the groups/components whose name contains one of these texts are pieces (accents and case do not count)'),
-    tags: opt(StrList).describe('Only the groups/components on a tag containing one of these texts are pieces'),
-    codes: opt(StrList).describe('Tag codes that mark a piece (default FN, JN, SN, EQ, DE)'),
-    exclude_names: opt(StrList).describe('Whole words: a group/component with one of them in its name is passed over. Things named wall, door, window, column, floor, ceiling, beam, stair (English or Vietnamese) and shaped like one are always passed over; skipped.excluded lists them'),
-    depth: opt(z.number().int().min(0).max(12)).describe('Take the pieces at this nesting depth (0 = top level) instead of guessing'),
-    min_size: opt(z.number().positive()).describe('Smaller things are passed over (default 150 mm)'),
-    max_size: opt(z.number().positive()).describe('A group longer than this on plan is opened and its children looked at (default 3200 mm)'),
-    z_from: z.number().default(0).describe('Level of the floor (mm)'),
-    z_top: opt(z.number().positive()).describe('Things that start this high above the floor are left out: ceilings, ceiling lights (default 2200)'),
+    ...pieceArgs,
+    ceiling: z.boolean().default(false).describe('The ceiling instead of the furniture, seen from below and laid over the floor plan (not mirrored). A light is what is tagged LT or EQ, has a telling name (downlight, đèn thả, diffuser, sprinkler...) or is a small thing above 2 m; the ceiling is what is tagged CL or named ceiling, else, where a room has none, the floor above. Things that differ in kind or in tag never share a block'),
+    z_top: opt(z.number().positive()).describe('Things that start this high above the floor are left out: ceilings, ceiling lights (default 2200); tagged pieces stay, except equipment on the ceiling (EQ). With ceiling=true: the height of the storey (default: up to the floor above, 4500 at most)'),
     cut_height: opt(z.number().positive()).describe('Height of the plan cut above the floor (default 1200)'),
     cut: z.boolean().default(true).describe('false: every piece is drawn whole, seen from above'),
-    detail: z.enum(['outline', 'normal', 'fine']).default('normal').describe('outline: outlines only; fine: more and shorter lines'),
-    max_lines: opt(z.number().int().min(0).max(5000)).describe('Most detail lines kept in one symbol, the longest first (normal 120, fine 600)'),
-    merge_gap: opt(z.number().min(0)).describe('Parts of one piece closer than this get one outline, e.g. the slats of a screen (default: only when a piece has more than 24 outlines)'),
-    match_geometry: z.boolean().default(true).describe('Compare the shape of separate groups, so copies that are no longer one definition share a symbol'),
-    include_hidden: z.boolean().default(false),
-    layers: opt(jsonish(z.record(Str, Str))).describe('CAD layer by tag code and kind, e.g. {"FN": "A-FURN", "JN": "A-FLOR-CASE", "loose": "A-FURN", "tall": "A-FLOR-CASE", "cut": "A-FURN-CUT"}'),
-    max_faces: opt(z.number().int().positive()).describe('Most faces read from the model (default 3,000,000); pieces beyond it are drawn as rectangles'),
-    list_only: z.boolean().default(false),
-    dxf_path: PlanPath('DXF file to write'),
-    json_path: PlanPath('JSON file to write'),
-    overwrite: Overwrite,
+    building: z.boolean().default(false).describe('Also the walls, columns, doors, glass and stairs, cut at cut_height, as polylines (walls and columns: closed outlines, joined where they touch) on A-WALL, S-COLS, A-DOOR, A-GLAZ, A-FLOR-STRS'),
+    layers: opt(jsonish(z.record(Str, Str))).describe('CAD layer by tag code and kind, e.g. {"FN": "A-FURN", "JN": "A-FLOR-CASE", "loose": "A-FURN", "tall": "A-FLOR-CASE", "cut": "A-FURN-CUT", "wall": "A-WALL", "door": "A-DOOR", "glass": "A-GLAZ", "column": "S-COLS"}'),
   },
   annotations: EDIT_IDEMPOTENT,
-}, async (args) => {
-  const { dxf_path: dxf, json_path: json, overwrite, list_only: listOnly, entity_ids: ids, selection, include_hidden: hidden, ...opts } = args;
+}, async (args) => pieceSymbols(args));
+
+const LOOK = { east: 0, north: 90, west: 180, south: 270 };
+server.registerTool('elevation_symbols', {
+  description:
+    'The furniture of the 3D model as 2D elevation symbols (seen from the side), for interior elevations in CAD: one block per kind of ' +
+    'piece as it is seen from that side, and one insert per piece at [distance along the wall, height above the floor]. The pieces are ' +
+    'found as in plan_symbols, and the DXF and JSON files have the same form; the inserts are listed from the back to the front ' +
+    '(depth: distance along the view). What a piece in front hides is not drawn: a piece hidden in part gets a block of its own with the lines ' +
+    'in sight (NAME_T1), one hidden wholly is listed in hidden_pieces; trim_hidden=false draws every piece whole, one block per kind. Give within = the part of the room in ' +
+    'front of one wall and look = the direction you look in (north = towards +Y, the wall at the top of the plan). Walls, floors ' +
+    'and ceilings are not drawn. With AutoCAD MCP insert_plan_symbols give each elevation a name of its own. Reads the model only.',
+  inputSchema: {
+    look: z.union([z.enum(['north', 'east', 'south', 'west']), z.number()]).describe('Direction of view: north = +Y, east = +X, or an angle in degrees counter-clockwise from +X'),
+    origin: opt(jsonish(z.array(z.number()).min(2).max(3))).describe('Point of the plan [x, y] (mm) where the drawing starts at 0: the left end of the wall as you look at it (default: the left end of the pieces found)'),
+    ...pieceArgs,
+    z_top: opt(z.number().positive()).describe('Things that start this high above the floor are left out (default 2500); tagged pieces stay, except equipment flat on the ceiling'),
+    trim_hidden: z.boolean().default(true).describe('Leave out the lines hidden by pieces in front (a glass or shower screen hides nothing; other glass counts as solid). false: every block whole and transparent'),
+    layers: opt(jsonish(z.record(Str, Str))).describe('CAD layer by tag code and kind, e.g. {"FN": "A-FURN", "JN": "A-FLOR-CASE", "loose": "A-FURN", "tall": "A-FLOR-CASE"}'),
+  },
+  annotations: EDIT_IDEMPOTENT,
+}, async ({ look, ...args }) => pieceSymbols({ z_top: 2500, ...args, look: typeof look === 'number' ? look : LOOK[look] }));
+
+// The meshes read so far, by model, definition and the mark of its mesh (it changes with the mesh): a second export with
+// other settings, or after a small change, reads only what is new. The oldest go first when there are too many.
+const meshCache = new Map();
+let meshBytes = 0;
+const MESH_CACHE_BYTES = 256 * 1024 * 1024;
+const meshKey = (model, hidden, d) => `${model}|${hidden ? 1 : 0}|${d.ref}:${d.k}`;
+function keepMesh(key, g) {
+  const m = { p: Float64Array.from(g.p), t: Int32Array.from(g.t), f: Int32Array.from(g.f), e: Int32Array.from(g.e) };
+  const bytes = m.p.byteLength + m.t.byteLength + m.f.byteLength + m.e.byteLength;
+  if (bytes > MESH_CACHE_BYTES / 4 || meshCache.has(key)) return m;
+  meshCache.set(key, { m, bytes });
+  meshBytes += bytes;
+  for (const [k, v] of meshCache) {
+    if (meshBytes <= MESH_CACHE_BYTES) break;
+    meshCache.delete(k);
+    meshBytes -= v.bytes;
+  }
+  return m;
+}
+let cachedModel = null;
+
+async function pieceSymbols(args) {
+  const { dxf_path: dxf, json_path: json, overwrite, list_only: listOnly, entity_ids: ids, selection, include_hidden: hidden, preview, guess_names: guess, language, ...opts } = args;
+  const elevation = opts.look !== undefined, above = !elevation && !!opts.ceiling;
   for (const p of [dxf, json]) {
     if (!p) continue;
     if (!path.isAbsolute(p)) throw new Error(`The path must be absolute (e.g. D:/Export/furniture.dxf), got: ${p}`);
@@ -1938,37 +2333,66 @@ server.registerTool('plan_symbols', {
   if (dxf && json && path.resolve(dxf).toLowerCase() === path.resolve(json).toLowerCase()) throw new Error('dxf_path and json_path are the same file: give two names.');
   if (selection && ids && ids.length) throw new Error('Give entity_ids or selection=true, not both.');
   if (opts.items === 'as_given' && !selection && !(ids && ids.length)) throw new Error('items "as_given" needs entity_ids or selection=true.');
-  const whole = await call('plan_tree', { entity_ids: ids ?? undefined, selection, include_hidden: hidden });
+  const part = selection || (ids && ids.length);
+  // most of the model will be drawn: read the meshes together with the tree, but for the ones kept from an earlier call
+  const all = !listOnly && !part && !opts.names?.length && !opts.tags?.length && !opts.within;
+  const marks = all && cachedModel ? [...meshCache.keys()].filter((k) => k.startsWith(`${cachedModel}|${hidden ? 1 : 0}|`)).map((k) => k.slice(k.lastIndexOf('|') + 1)) : [];
+  const whole = await call('plan_tree', { entity_ids: ids ?? undefined, selection, include_hidden: hidden, ...(all ? { mesh: true, have: marks.length ? marks : undefined } : {}) });
   if (!whole || !Array.isArray(whole.defs)) throw new Error('The SketchUp bridge is older than this server: run install_sketchup_bridge and restart SketchUp.');
+  cachedModel = String(whole.model ?? '');
   // the entities to look into, each at its place in the model (also when it lies inside other groups)
   let tree = whole;
   const scopeNotes = [];
-  if (selection || (ids && ids.length)) {
+  if (part) {
     const scoped = scopeTree(whole, whole.scope ?? ids ?? []);
     if (!scoped.tree.roots.length) throw new Error(selection ? 'No group or component is selected in SketchUp.' : `No group or component with id ${(ids ?? []).join(', ')} in the model (ids change when the model is opened again).`);
     if (scoped.missing.length) scopeNotes.push(`not found, or not a group or component: id ${scoped.missing.join(', ')}`);
     tree = scoped.tree;
     tree.loose_faces = 0;
+    tree.top = undefined;
   }
-  const options = { ...opts, include_hidden: hidden };
+  if (opts.building && !part && whole.top === undefined) {
+    scopeNotes.push(`The bridge in SketchUp is older than this server: ${whole.loose_faces ? `${whole.loose_faces} faces` : 'what is'} drawn outside any group (often walls) ` +
+      'is missing from the building. Run install_sketchup_bridge, restart SketchUp and call again.');
+  }
+  const lang = language ?? (looksVietnamese([...(whole.tags ?? []), ...tree.roots.map((r) => r.name)]) ? 'vi' : 'en');
+  const options = { ...opts, include_hidden: hidden, guess, language: lang };
+  const withImage = (result, png) => (png ? { content: [...text(result).content, { type: 'image', data: png.toString('base64'), mimeType: 'image/png' }] } : text(result));
+  const fetchGeo = async (indexes) => {
+    const out = {}, miss = [];
+    for (const i of indexes) {
+      const d = tree.defs[i];
+      const hit = d.k && meshCache.get(meshKey(cachedModel, hidden, d));
+      if (hit) out[i] = hit.m; else miss.push(i);
+    }
+    if (miss.length) {
+      const r = await call('plan_geometry', { defs: miss.map((i) => tree.defs[i].ref), include_hidden: hidden });
+      for (const i of miss) {
+        const d = tree.defs[i], g = r.geo[String(d.ref)];
+        if (g && g.k !== undefined && d.k !== undefined && g.k !== d.k) throw new Error('The model was changed in SketchUp while it was being read: call the tool again.');
+        out[i] = g && d.k ? keepMesh(meshKey(cachedModel, hidden, d), g) : g;
+      }
+    }
+    return out;
+  };
   if (listOnly) {
-    const found = findItems(tree, options);
-    const rows = found.items.map((i) => ({ id: i.id, name: i.name || null, source_name: i.source_name || null, tag: i.tag, size: i.size, found_by: i.kind, path: i.path.filter(Boolean).join(' > ') || null }));
-    return text({
+    const found = above ? await lookUp(tree, fetchGeo, options) : findItems(tree, options);
+    const rows = found.items.map((i, n) => ({ no: n + 1, id: i.id, name: i.name || null, source_name: i.source_name || null, tag: i.tag, size: i.size, found_by: i.kind, path: i.path.filter(Boolean).join(' > ') || null }));
+    const shot = preview && rows.length ? drawPreview({ boxes: found.items.map((i) => [i.box[0], i.box[1], i.box[3], i.box[4]]) }) : null;
+    return withImage({
       model: tree.model, pieces: rows.length, items: rows.slice(0, 150), more: rows.length > 150 ? rows.length - 150 : undefined,
       skipped: found.skipped, holders: found.holders, faces_in_model: tree.faces, notes: scopeNotes.length ? scopeNotes : undefined,
-    });
+    }, shot?.png);
   }
-  const fetchGeo = async (indexes) => {
-    const r = await call('plan_geometry', { defs: indexes.map((i) => tree.defs[i].ref), include_hidden: hidden });
-    return Object.fromEntries(indexes.map((i) => [i, r.geo[String(tree.defs[i].ref)]]));
-  };
   const r = await planSymbols(tree, fetchGeo, options);
+  r.symbols.forEach((s, i) => { s.no = i + 1; });
   const files = {};
   const full = {
-    unit: 'mm', model: tree.model, cut_height: r.cut_height,
-    how_to: 'CAD: one block per symbol (entities relative to base), one insert per instance (at, rotation in degrees, scale [x, y]: y = -1 is a mirrored piece).',
-    symbols: r.symbols, instances: r.instances, unnamed: r.unnamed,
+    unit: 'mm', model: tree.model, view: elevation ? { look: opts.look, origin: r.origin, x: 'along the wall, to the right as you look at it', y: 'height above the floor' } : undefined, cut_height: r.cut_height,
+    how_to: elevation
+      ? 'CAD: one block per symbol (entities relative to base), one insert per instance in the order given (from the back to the front; at = [along the wall, height], rotation in degrees, scale [x, y]).'
+      : 'CAD: one block per symbol (entities relative to base), one insert per instance (at, rotation in degrees, scale [x, y]: y = -1 is a mirrored piece).',
+    symbols: r.symbols, instances: r.instances, hidden_pieces: r.hidden_pieces, building: r.building, ceiling: r.ceiling, unnamed: r.unnamed,
   };
   if (json) { await fs.mkdir(path.dirname(path.resolve(json)), { recursive: true }); await fs.writeFile(path.resolve(json), JSON.stringify(full)); files.json = path.resolve(json); }
   if (dxf) { await fs.mkdir(path.dirname(path.resolve(dxf)), { recursive: true }); await fs.writeFile(path.resolve(dxf), toDxf(r), 'latin1'); files.dxf = path.resolve(dxf); }
@@ -1978,18 +2402,24 @@ server.registerTool('plan_symbols', {
   const byLayer = {};
   for (const i of r.instances) byLayer[i.layer] = (byLayer[i.layer] ?? 0) + 1;
   const notes = [...scopeNotes, ...r.notes];
-  if (!r.instances.length) notes.push('No piece found: try list_only=true, another depth or max_size, or name the pieces (names, tags, entity_ids).');
+  if (r.unnamed.some((u) => u.guess)) notes.push('The names of the pieces without a name are guesses: show them to the user, and pass corrections in labels.');
+  if (!r.instances.length && above) notes.push('No light or other thing found on the ceiling: tag them LT-01..., name them, or pass their ids in entity_ids with items=as_given.');
+  else if (!r.instances.length) notes.push('No piece found: try list_only=true, another depth or max_size, or name the pieces (names, tags, entity_ids).');
   if (!inline && !json && !dxf) notes.push('The symbols are too large to list here: pass dxf_path or json_path to get them.');
-  return text({
-    model: tree.model, pieces: r.instances.length, symbols_count: r.symbols.length, by_layer: byLayer, cut_height: r.cut_height, files: Object.keys(files).length ? files : undefined,
+  const b = r.building;
+  const shot = preview && (r.instances.length || b?.entities.length || r.ceiling?.entities.length) ? drawPreview(r, elevation ? { fill: opts.trim_hidden === false, ground: true } : {}) : null;
+  return withImage({
+    model: tree.model, pieces: r.instances.length, symbols_count: r.symbols.length, by_layer: byLayer, cut_height: r.cut_height ?? undefined, origin: r.origin, files: Object.keys(files).length ? files : undefined,
     symbols: r.symbols.slice(0, 80).map(({ entities, ...s }) => (inline ? { ...s, entities } : s)),
     symbols_more: r.symbols.length > 80 ? `${r.symbols.length - 80} more symbols (the ones with the fewest pieces): ${inFile}` : undefined,
-    instances: r.instances.length <= 60 ? r.instances : undefined,
+    instances: r.instances.length <= 60 ? r.instances : undefined, hidden_pieces: r.hidden_pieces?.slice(0, 40),
     instances_note: r.instances.length > 60 ? `${r.instances.length} inserts: in the file${json || dxf ? '' : ' (pass json_path or dxf_path)'}` : undefined,
+    building: b ? { cut_at: b.cut_at, lines: b.lines, doors: b.openings.slice(0, 60), doors_more: b.openings.length > 60 ? b.openings.length - 60 : undefined, unread: b.unread } : undefined,
+    ceiling: r.ceiling ? { lines: r.ceiling.entities.length, parts: r.ceiling.parts, levels: r.ceiling.levels.slice(0, 40).map(({ room, ...l }) => l), levels_more: r.ceiling.levels.length > 40 ? r.ceiling.levels.length - 40 : undefined } : undefined,
     unnamed: r.unnamed.length ? r.unnamed.slice(0, 60) : undefined, unnamed_more: r.unnamed.length > 60 ? `${r.unnamed.length - 60} more without a name: ${inFile}` : undefined, skipped: r.skipped, holders: r.holders.length ? r.holders : undefined,
     notes: notes.length ? notes : undefined,
-  });
-});
+  }, shot?.png);
+}
 
 // ---------------------------------------------------------------- install the Ruby bridge into SketchUp
 // main.rb first, loader su_mcp.rb last: if something fails in between, SketchUp never loads a loader without main.rb.

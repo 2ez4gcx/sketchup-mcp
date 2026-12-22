@@ -68,6 +68,10 @@ module SuMcpOffline
         @z = z.to_f
       end
 
+      def to_a
+        [@x, @y, @z]
+      end
+
       def -(other)
         Vector3d.new(@x - other.x, @y - other.y, @z - other.z)
       end
@@ -249,6 +253,8 @@ module SuMcpOffline
 
     class Face
       PointInside = 1
+      PointOnVertex = 2
+      PointOnEdge = 4
       PointOutside = 16
       attr_reader :loops, :layer
 
@@ -391,6 +397,10 @@ module SuMcpOffline
 
       def title
         'offline'
+      end
+
+      def path
+        ''
       end
 
       def materials
@@ -538,7 +548,7 @@ module SuMcpOffline
   end
 
   def self.ctx(min_ded = 0.0)
-    E.mt_ctx({ 'min_deduction_m2' => min_ded, 'opening_codes' => %w[DR WN], 'real_codes' => %w[FL CL WL SK] }, 0.5, 600.0)
+    E.mt_ctx({ 'min_deduction_m2' => min_ded, 'opening_codes' => %w[DR WN], 'real_codes' => %w[FL CL WL SK PA] }, 0.5, 600.0)
   end
 
   # Measure the parts given (each one piece on its own tag) in a fresh takeoff; the accumulators by tag.
@@ -707,7 +717,7 @@ module SuMcpOffline
     shell.face([[xa, ya, 0], [xb, yb, 0], [xb, yb, 2700], [xa, ya, 2700]])
   end
   a = measure([shell])['WL-41 T']
-  check('segmented wall panel as an open solid: half of its upright faces (8.67), reported as approximate', [a['wall'].round(2), a['not_straight'].size], [8.67, 1])
+  check('segmented wall panel as an open solid: one side, 3200 x 2700 = 8.64, nothing approximate', [a['wall'].round(3), a['not_straight'].size, a['not_thin'].size], [8.64, 0, 0])
   fresh
   raft = Part.new('raft', 'CL-41 T').box(0, 0, 2400, 3000, 2000, 80)
   Part.new('floor', 'XX floor').box(-1000, -1000, -12, 5000, 4000, 12)
@@ -764,6 +774,336 @@ module SuMcpOffline
   ts = E.cmd_plan_tree('entity_ids' => [room.entityID])
   check('plan_tree: with entity_ids the whole model is still sent, with the ids asked for', [ts['roots'].size, ts['scope']], [3, [room.entityID]])
   check('plan_geometry: an unknown definition is refused', (E.cmd_plan_geometry('defs' => [1]) rescue 'refused'), 'refused')
+  # 1.10: the meshes are read with the tree, but for the ones the server has; the mark of a definition follows its mesh
+  E.plan_forget
+  tm = E.cmd_plan_tree('mesh' => true)
+  check('plan_tree with mesh: the tree is the same', tm['defs'].map { |d| [d['ref'], d['nf'], d['ne'], d['ob'], d['m'], d['k']] }, t['defs'].map { |d| [d['ref'], d['nf'], d['ne'], d['ob'], d['m'], d['k']] })
+  check('plan_geometry after it: the same mesh as when it is read alone', E.cmd_plan_geometry('defs' => [d0['ref'], le['ref']])['geo'].values, [g, gl])
+  E.plan_forget
+  E.cmd_plan_tree('mesh' => true, 'have' => ["#{d0['ref']}:#{d0['k']}"])
+  kept = E.instance_variable_get(:@plan_kept)[1].keys
+  check('plan_tree with have: a mesh the server has is not read again', [kept.include?(d0['ref']), kept.include?(le['ref'])], [false, true])
+  fresh
+  wide = Part.new('Desk', nil).box(0, 0, 0, 1001, 500, 700)
+  wide.place(0, 0, 0)
+  dw = E.cmd_plan_tree({})['defs'].find { |d| d['nf'] == 6 && d['ob'][3] == 1001.0 }
+  check('plan_tree: another width gives another mark', dw['k'] == d0['k'], false)
+  dent = Part.new('Dent', nil)
+  dent.face([[0, 0, 0], [1000, 0, 0], [500, 200, 0], [0, 1000, 0]]) # four corners, one of them turned inwards
+  dent.face([[0, 0, 500], [1000, 0, 500], [1000, 1000, 500], [500, 1000, 500], [0, 1000, 500]]) # five, one on a straight side
+  dent.place(5000, 0, 0)
+  dd = E.cmd_plan_tree({})['defs'].find { |d| d['nf'] == 2 }
+  gd = E.cmd_plan_geometry('defs' => [dd['ref']])['geo'][dd['ref'].to_s]
+  k = -1
+  areas = gd['f'].map do |n|
+    Array.new(n) do
+      pa, pb, pc = gd['t'][(k += 1) * 3, 3].map { |i| gd['p'][i * 3, 3] }
+      ((pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])).abs / 2.0
+    end.inject(:+).round
+  end
+  check('plan_geometry: a face with a corner turned inwards keeps its area, so does one with a point on a straight side', areas, [350_000, 1_000_000])
+  wall = Part.new('Wall with a door', nil)
+  wall.face([[0, 0, 0], [4000, 0, 0], [4000, 0, 2800], [0, 0, 2800]])
+  cut_face = wall.faces[0]
+  def cut_face.area(_tr = nil) # as when a glued component cuts an opening: the corners stay, the area is less
+    super - 900 * 2100 / 645.16
+  end
+  def cut_face.mesh(_flags = 0)
+    @meshed = true
+    super
+  end
+  wall.place(0, 9000, 0)
+  dc = E.cmd_plan_tree({})['defs'].find { |d| d['nf'] == 1 && d['ob'] && d['ob'][3] == 4000.0 }
+  E.cmd_plan_geometry('defs' => [dc['ref']])
+  check('plan_geometry: a wall with an opening cut by a glued door is read with Face#mesh', cut_face.instance_variable_get(:@meshed), true)
+  ell.faces.each { |f| Sketchup::MODEL.entities << f }
+  top = E.cmd_plan_tree({})['top']
+  check('plan_tree: what lies outside any group is sent as ref 0', [top['ref'], top['nf']], [0, 1])
+  check('plan_geometry: ref 0 is the mesh of what lies outside any group', E.cmd_plan_geometry('defs' => [0])['geo']['0']['f'], [4])
+
+  # the mark also follows what the edges do not tell, and nothing is read while a group is open
+  flat = lambda do |dx, dy|
+    fresh
+    q = Part.new('Flat', nil)
+    q.face([[dx, dy, 0], [dx + 700, dy, 0], [dx + 700, dy + 900, 0], [dx, dy + 900, 0]])
+    q.place(0, 0, 0)
+    E.plan_forget
+    E.cmd_plan_tree({})['defs'].map { |d| d['k'] }.last
+  end
+  check('plan_tree: a flat piece drawn 300, -100 further has another mark', flat.call(0, 0) == flat.call(300, -100), false)
+  fresh
+  host = Part.new('Wall and window', nil).box(0, 0, 0, 4000, 200, 2800)
+  pane = Part.new('Window', nil).box(0, 0, 0, 900, 50, 1200)
+  glued = pane.place(1000, 0, 900, host.definition.entities)
+  host.place(0, 0, 0)
+  def glued.glued_to
+    true
+  end
+  E.plan_forget
+  k0 = E.cmd_plan_tree({})['defs'].find { |d| d['name'] == 'Wall and window' }['k']
+  glued.at = [1500 / 25.4, 0.0, 900 / 25.4]
+  E.plan_forget
+  k1 = E.cmd_plan_tree({})['defs'].find { |d| d['name'] == 'Wall and window' }['k']
+  check('plan_tree: a window glued to a wall and moved gives the wall another mark', k0 == k1, false)
+  wref = E.cmd_plan_tree({})['defs'][0]
+  check('plan_geometry: the mesh carries the mark of the tree', E.cmd_plan_geometry('defs' => [wref['ref']])['geo'][wref['ref'].to_s]['k'], wref['k'])
+  def (Sketchup::MODEL).active_path
+    [1]
+  end
+  refused = [-> { E.cmd_plan_tree({}) }, -> { E.cmd_plan_geometry('defs' => [wref['ref']]) }, -> { E.cmd_export_web_walk('folder' => '/nowhere/at/all') }].map do |f|
+    begin
+      f.call
+      'read'
+    rescue ArgumentError => e
+      e.message[/open for editing/]
+    end
+  end
+  check('nothing is read while a group is open for editing (tree, meshes, web walk)', refused, ['open for editing'] * 3)
+  def (Sketchup::MODEL).active_path
+    nil
+  end
+
+  # ---- 1.10 walls that turn, drawn as solids
+  # a closed outline of the plan (mm), pushed up; windows: [side of the outline, side opposite, from, to, sill, head]
+  prism = lambda do |name, tag, outline, h, holes = []|
+    pt = Part.new(name, tag)
+    m = outline.size
+    cut = {}
+    holes.each do |i, j, f0, f1, z0, z1|
+      at = lambda { |k, f| pa = outline[k]; pb = outline[(k + 1) % m]; [pa[0] + f * (pb[0] - pa[0]), pa[1] + f * (pb[1] - pa[1])] }
+      # the opposite side runs the other way
+      a0, a1, b0, b1 = at.call(i, f0), at.call(i, f1), at.call(j, 1 - f0), at.call(j, 1 - f1)
+      cut[i] = [[*a0, z0], [*a1, z0], [*a1, z1], [*a0, z1]]
+      cut[j] = [[*b0, z0], [*b1, z0], [*b1, z1], [*b0, z1]]
+      pt.face([[*a0, z0], [*b0, z0], [*b0, z1], [*a0, z1]])
+      pt.face([[*a1, z0], [*b1, z0], [*b1, z1], [*a1, z1]])
+      pt.face([[*a0, z0], [*a1, z0], [*b1, z0], [*b0, z0]])
+      pt.face([[*a0, z1], [*a1, z1], [*b1, z1], [*b0, z1]])
+    end
+    [0, h].each { |z| pt.face(outline.map { |x, y| [x, y, z] }) }
+    m.times do |i|
+      pa = outline[i]
+      pb = outline[(i + 1) % m]
+      pt.face([[*pa, 0], [*pb, 0], [*pb, h], [*pa, h]], cut[i] ? [cut[i]] : [])
+    end
+    pt
+  end
+  arc = lambda { |r, n, turn| (0..n).map { |i| w = turn * i / n; [r * Math.cos(w), r * Math.sin(w)] } }
+  quarter = Math::PI / 2
+  curved = arc.call(2100, 12, quarter) + arc.call(2000, 12, quarter).reverse
+  side = lambda { |r| 2 * r * Math.sin(quarter / 24) * 12 * 2.7 / 1000 }
+  fresh
+  a = measure([prism.call('curved wall', 'PA-51 T', curved, 2700)])['PA-51 T']
+  check('curved partition as a solid (a quarter circle, 100 thick): the mean of its two sides', a['wall'], (side.call(2100) + side.call(2000)) / 2, 0.001)
+  check('... and it is no longer reported as not thin or approximate', [a['not_thin'].size, a['not_straight'].size], [0, 0])
+  fresh
+  Part.new('floor inside', 'FL-51 T').face([[0, 0, 0]] + arc.call(1999, 12, quarter).map { |x, y| [x, y, 0] })
+  a = measure([prism.call('curved finish', 'WL-51 T', curved, 2700)])['WL-51 T']
+  check('curved wall finish: the side that looks into the room', a['wall'], side.call(2000), 0.001)
+  fresh
+  a = measure([prism.call('curved wall, window', 'PA-52 T', curved, 2700, [[5, 19, 0.25, 0.75, 900, 2100]])])['PA-52 T']
+  cut = (2 * 2100 * Math.sin(quarter / 24) + 2 * 2000 * Math.sin(quarter / 24)) / 2 * 0.5 * 1.2 / 1000
+  check('curved partition with a window: the window is deducted', a['wall'], (side.call(2100) + side.call(2000)) / 2 - cut, 0.001)
+  fresh
+  ell = [[0, 0], [4000, 0], [4000, 100], [100, 100], [100, 3000], [0, 3000]]
+  a = measure([prism.call('corner', 'PA-53 T', ell, 2700)])['PA-53 T']
+  check('a corner of two walls as one solid: (7.00 + 6.80) / 2 x 2.70 = 18.63', a['wall'], 18.63, 0.001)
+  fresh
+  ring = Part.new('ring', 'PA-54 T')
+  outer = arc.call(1500, 24, 2 * Math::PI)[0...-1]
+  inner = arc.call(1400, 24, 2 * Math::PI)[0...-1]
+  [0, 2700].each { |z| ring.face(outer.map { |x, y| [x, y, z] }, [inner.map { |x, y| [x, y, z] }]) }
+  [outer, inner].each { |l| l.each_with_index { |(xa, ya), i| xb, yb = l[(i + 1) % l.size]; ring.face([[xa, ya, 0], [xb, yb, 0], [xb, yb, 2700], [xa, ya, 2700]]) } }
+  a = measure([ring])['PA-54 T']
+  check('a round room as one solid: the mean of the outer and the inner side', a['wall'], 2 * 1450 * Math.sin(Math::PI / 24) * 24 * 2.7 / 1000, 0.001)
+  fresh
+  r = measure([Part.new('column', 'PA-55 T').box(0, 0, 0, 400, 400, 2700), Part.new('block', 'PA-56 T').box(5000, 0, 0, 3000, 4000, 2700),
+               prism.call('octagon', 'PA-57 T', arc.call(300, 8, 2 * Math::PI)[0...-1].map { |x, y| [x + 9000, y] }, 2700)])
+  check('a column, a whole room drawn as one block and an eight-sided post are still reported, not measured', %w[PA-55 PA-56 PA-57].map { |t| x = r["#{t} T"]; [x['wall'].round(2), x['not_thin'].size] }, [[0.0, 1]] * 3)
+
+  # what the review of 1.10 found
+  fresh
+  a = measure([prism.call('corner, window', 'PA-58 T', ell, 2700, [[0, 2, 0.4, 0.5, 1000, 1500]])], 0.25)['PA-58 T']
+  check('a corner with a small opening: it is deducted, listed and known as smaller than min_deduction', [a['ow_n'], a['ow_sn'], a['ow_sa'].round(3) > 0.19 && a['ow_sa'].round(3) < 0.21], [1, 1, true])
+  fresh
+  c = ctx
+  pt = prism.call('corner, no opening', 'PA-59 T', ell, 2700)
+  E.mt_piece(pt.faces, Geom::Transformation.new, 'PA-59 T', false, c, pt.group, '', pt.group)
+  c['doors'] << { 'c' => Geom::Point3d.new(2000 / 25.4, 50 / 25.4, 1050 / 25.4), 'id' => 7, 'name' => 'Door', 'tag' => 'DR-01 T' }
+  E.mt_uncut(c)
+  check('a corner that is not cut where a door stands is reported', c['rows'][['PA-59 T', '']]['uncut_n'], 1)
+  fresh
+  Part.new('floor under', 'FL-59 T').box(-3000, -3000, -12, 12_000, 12_000, 12)
+  drop = Part.new('dropped box', 'CL-59 T')
+  l2 = [[0, 0], [4000, 0], [4000, 150], [150, 150], [150, 3000], [0, 3000]]
+  [2400, 2700].each { |z| drop.face(l2.map { |x, y| [x, y, z] }) }
+  l2.each_with_index { |(xa, ya), i| xb, yb = l2[(i + 1) % 6]; drop.face([[xa, ya, 2400], [xb, yb, 2400], [xb, yb, 2700], [xa, ya, 2700]]) }
+  a = measure([drop])['CL-59 T']
+  check('a dropped ceiling box that turns keeps its underside and all its drops: 1.0275 + 14.00 x 0.30 = 5.2275', [a['wall'], (a['down'] + a['rise_down'] + a['box_low'] + a['box_tall']).round(4)], [0.0, 5.2275])
+  fresh
+  half = Part.new('half wall, a skin', 'WL-59 T')
+  half.face(ell.map { |x, y| [x, y, 1100] })
+  ell.each_with_index { |(xa, ya), i| xb, yb = ell[(i + 1) % 6]; half.face([[xa, ya, 0], [xb, yb, 0], [xb, yb, 1100], [xa, ya, 1100]]) }
+  a = measure([half])['WL-59 T']
+  check('a finish on both sides of a half wall that turns is counted on both: 14.00 x 1.10 = 15.40', a['wall'], 15.4, 0.001)
+
+  # a curved wall 100 thick (a quarter circle, inner radius r, n parts), an opening from part f0 to part f1 of the way;
+  # back: how deep a niche in the inner side is (nil: the opening goes through)
+  bow = lambda do |name, r, n, f0, f1, z0, z1, h, back = nil|
+    pt = Part.new(name, "#{name} T")
+    on = lambda { |rad| (0..n).map { |i| w = Math::PI / 2 * i / n; [rad * Math.cos(w), rad * Math.sin(w)] } }
+    mix = lambda { |l, f| i = [f.floor, n - 1].min; [0, 1].map { |q| l[i][q] + (f - i) * (l[i + 1][q] - l[i][q]) } }
+    outer, inner = on.call(r + 100), on.call(r)
+    far = back ? on.call(r + back) : outer
+    [0, h].each { |z| pt.face((outer + inner.reverse).map { |x, y| [x, y, z] }) }
+    [0, n].each { |i| pt.face([[*outer[i], 0], [*outer[i], h], [*inner[i], h], [*inner[i], 0]]) }
+    [outer, inner].each do |l|
+      n.times do |i|
+        a, b, s, e = [*l[i], 0], [*l[i + 1], 0], [f0, i].max, [f1, i + 1].min
+        if s >= e || (back && l.equal?(outer))
+          pt.face([a, b, [*l[i + 1], h], [*l[i], h]])
+        else
+          p, q = mix.call(l, s), mix.call(l, e)
+          if s > i && e < i + 1
+            pt.face([a, b, [*b[0, 2], h], [*a[0, 2], h]], [[[*p, z0], [*q, z0], [*q, z1], [*p, z1]]])
+          elsif s <= i && e >= i + 1
+            pt.face([a, b, [*b[0, 2], z0], [*a[0, 2], z0]])
+            pt.face([[*a[0, 2], z1], [*b[0, 2], z1], [*b[0, 2], h], [*a[0, 2], h]])
+          elsif s > i
+            pt.face([a, b, [*b[0, 2], z0], [*p, z0], [*p, z1], [*b[0, 2], z1], [*b[0, 2], h], [*a[0, 2], h]])
+          else
+            pt.face([a, b, [*b[0, 2], h], [*a[0, 2], h], [*a[0, 2], z1], [*q, z1], [*q, z0], [*a[0, 2], z0]])
+          end
+        end
+      end
+    end
+    cuts = [f0] + (0..n).select { |i| i > f0 && i < f1 } + [f1]
+    cuts.each_cons(2) do |s, e|
+      [z0, z1].each { |z| pt.face([[*mix.call(far, s), z], [*mix.call(far, e), z], [*mix.call(inner, e), z], [*mix.call(inner, s), z]]) }
+      pt.face([[*mix.call(far, s), z0], [*mix.call(far, e), z0], [*mix.call(far, e), z1], [*mix.call(far, s), z1]]) if back
+    end
+    [f0, f1].each { |s| pt.face([[*mix.call(far, s), z0], [*mix.call(far, s), z1], [*mix.call(inner, s), z1], [*mix.call(inner, s), z0]]) }
+    pt
+  end
+  long = lambda { |rad, n, parts| 2 * rad * Math.sin(Math::PI / 4 / n) * parts / 1000 }
+  fresh
+  a = measure([bow.call('PA-61', 3000, 12, 3.5, 6.5, 900, 2100, 2700)], 0.5)['PA-61 T']
+  check('a window over four parts of a curved wall is one opening, not four small ones', [a['ow_n'], a['ow_sn'], a['ow_a'].round(3)], [1, 0, ((long.call(3000, 12, 3) + long.call(3100, 12, 3)) / 2 * 1.2).round(3)])
+  check('... and is deducted', a['wall'], (long.call(3000, 12, 12) + long.call(3100, 12, 12)) / 2 * 2.7 - a['ow_a'], 0.001)
+  fresh
+  a = measure([bow.call('PA-62', 3000, 12, 3.5, 6.5, 900, 2100, 2700, 60)], 0.5)['PA-62 T']
+  check('a niche in a curved wall is not an opening', a['ow_n'], 0)
+  # the finish of a room of 4 x 3 m as one ring of 12 mm board
+  hoop = lambda do |name, holes|
+    pt = Part.new(name, "#{name} T")
+    o = [[0, 0], [4000, 0], [4000, 3000], [0, 3000]]
+    i = [[12, 12], [3988, 12], [3988, 2988], [12, 2988]]
+    [0, 2700].each { |z| pt.face(o.map { |x, y| [x, y, z] }, [i.map { |x, y| [x, y, z] }]) }
+    at = lambda { |x, c| [[x, c[0], c[2]], [x, c[1], c[2]], [x, c[1], c[3]], [x, c[0], c[3]]] }
+    [[o, 0], [i, 12]].each { |l, x| 4.times { |k| p, q = l[k], l[(k + 1) % 4]; pt.face([[*p, 0], [*q, 0], [*q, 2700], [*p, 2700]], k == 3 ? holes.map { |c| at.call(x, c) } : []) } }
+    holes.each { |c| p, q = at.call(0, c), at.call(12, c); 4.times { |k| j = (k + 1) % 4; pt.face([p[k], p[j], q[j], q[k]]) } }
+    pt
+  end
+  fresh
+  a = measure([hoop.call('WL-63', [[900, 2100, 900, 2400], [2300, 2700, 2000, 2400]])], 0.25)['WL-63 T']
+  check('the finish of a room as one ring: its window and its vent are openings, though the far wall lies behind them', [a['ow_n'], a['ow_sn'], a['ow_a'].round(3)], [2, 1, 1.96])
+  # the same ring with a doorway: the lower border goes round it
+  fresh
+  pt = Part.new('ring with a doorway', 'WL-64 T')
+  o = [[0, 0], [4000, 0], [4000, 3000], [0, 3000]]
+  i = [[12, 12], [3988, 12], [3988, 2988], [12, 2988]]
+  pt.face(o.map { |x, y| [x, y, 2700] }, [i.map { |x, y| [x, y, 2700] }])
+  pt.face([[0, 1000, 0], [0, 0, 0], [4000, 0, 0], [4000, 3000, 0], [0, 3000, 0], [0, 1900, 0], [12, 1900, 0], [12, 2988, 0], [3988, 2988, 0], [3988, 12, 0], [12, 12, 0], [12, 1000, 0]])
+  [[o, 0], [i, 12]].each { |l, x| 4.times { |k| p, q = l[k], l[(k + 1) % 4]; pt.face(k == 3 ? [[*p, 0], [x, 1900, 0], [x, 1900, 2100], [x, 1000, 2100], [x, 1000, 0], [*q, 0], [*q, 2700], [*p, 2700]] : [[*p, 0], [*q, 0], [*q, 2700], [*p, 2700]]) } }
+  pt.face([[0, 1000, 0], [0, 1000, 2100], [12, 1000, 2100], [12, 1000, 0]])
+  pt.face([[0, 1900, 0], [0, 1900, 2100], [12, 1900, 2100], [12, 1900, 0]])
+  pt.face([[0, 1000, 2100], [0, 1900, 2100], [12, 1900, 2100], [12, 1000, 2100]])
+  a = measure([pt], 0.25)['WL-64 T']
+  check('... and so is a doorway: 0.90 x 2.10', [a['ow_n'], a['ow_a'].round(3)], [1, 1.89])
+
+  # a wall in the form of a U whose middle leg is lower than the other two, and a room whose ring has a lower wall
+  u = [[0, 0], [0, 3000], [3000, 3000], [3000, 0], [2900, 0], [2900, 2900], [100, 2900], [100, 0]]
+  stepped = lambda do |name, sides, tops, low|
+    pt = Part.new(name, "#{name} T")
+    # (an edge ends where the lower leg does)
+    at = lambda { |p, h| h > 1100 && [2900, 3000].include?(p[1]) ? [[*p, 1100]] : [] }
+    sides.each { |a, b, h| pt.face([[*a, 0], [*b, 0], *at.call(b, h), [*b, h], [*a, h], *at.call(a, h)]) }
+    tops.each { |poly, z| pt.face(poly.map { |x, y| [x, y, z] }) }
+    low.each { |poly| pt.face(poly) }
+    pt
+  end
+  hs = [2700, 1100, 2700, 2700, 2700, 1100, 2700, 2700]
+  fresh
+  a = measure([stepped.call('PA-65', u.each_index.map { |i| [u[i], u[(i + 1) % 8], hs[i]] },
+                            [[u, 0], [[[0, 0], [100, 0], [100, 2900], [0, 3000]], 2700], [[[100, 2900], [2900, 2900], [3000, 3000], [0, 3000]], 1100], [[[2900, 0], [3000, 0], [3000, 3000], [2900, 2900]], 2700]],
+                            [[[0, 3000, 1100], [100, 2900, 1100], [100, 2900, 2700], [0, 3000, 2700]], [[3000, 3000, 1100], [2900, 2900, 1100], [2900, 2900, 2700], [3000, 3000, 2700]]])], 0.25)['PA-65 T']
+  check('a wall whose middle leg is lower than the others has no opening there', [a['ow_n'], a['wall'].round(3)], [0, ((3.0 + 3.0 + 2.9 + 2.9) / 2 * 2.7 + (3.0 + 2.8) / 2 * 1.1).round(3)])
+
+  # ---- 1.10 rooms with one name
+  bounds = Struct.new(:lo, :hi) do
+    def empty?
+      false
+    end
+
+    def corner(i)
+      Geom::Point3d.new((i & 1).zero? ? lo[0] : hi[0], (i & 2).zero? ? lo[1] : hi[1], (i & 4).zero? ? lo[2] : hi[2])
+    end
+  end
+  # id, the box in mm, the codes of the tagged things in it
+  room = lambda do |id, x, y, z, w, d, h = 2700, codes = []|
+    kids = codes.map { |c| g = Sketchup::Group.new(c, "#{c}-01 T"); g.definition = Sketchup::Definition.new(c, []); g }
+    dfn = Struct.new(:bounds, :entities).new(bounds.new([x / 25.4, y / 25.4, z / 25.4], [(x + w) / 25.4, (y + d) / 25.4, (z + h) / 25.4]), kids)
+    Struct.new(:definition, :entityID).new(dfn, id)
+  end
+  # the names the groups get in the table, and the names reported as shared
+  named = lambda do |groups, others = [], inside = '', name = 'Bedroom'|
+    c = ctx
+    keys = groups.map { |g| E.mt_room_key(inside, name, g, Geom::Transformation.new, c) }
+    keys.each_with_index { |k, i| c['rows'][["FN-0#{i} T", k]] = E.mt_new }
+    others.each { |k| c['rows'][['FN-99 T', k]] = E.mt_new }
+    same, split = E.mt_room_names(c)
+    [keys.each_index.map { |i| c['rows'].keys.find { |t, _r| t == "FN-0#{i} T" }[1] }, same.map { |s| s['groups'] }, split.map { |s| s['rooms'].map { |r| r['id'] } }]
+  end
+  keys = [room.call(1, 0, 0, 0, 4000, 3000), room.call(2, 4100, 0, 0, 3000, 3000), room.call(3, 200, 200, 0, 3000, 2000), room.call(4, 0, 0, 3300, 4000, 3000), room.call(5, 0, 2990, 0, 4000, 10)]
+  check('rooms of one name: next door and upstairs they are kept apart; furniture over the floor of a room, or one wall, belongs to it', named.call(keys), [['Bedroom', 'Bedroom (2)', 'Bedroom', 'Bedroom (3)', 'Bedroom'], [3], [[1, 2, 4]]])
+  # floor, ceiling and furniture as groups of their own, on two storeys: they touch in height only
+  parts = [room.call(1, 0, 0, -12, 4000, 3000, 12, ['FL']), room.call(2, 0, 0, 2700, 4000, 3000, 9, ['CL']), room.call(3, 500, 500, 0, 2000, 1800, 500, ['FN']),
+           room.call(4, 0, 0, 2988, 4000, 3000, 12, ['FL']), room.call(5, 0, 0, 5700, 4000, 3000, 9, ['CL']), room.call(6, 500, 500, 3000, 2000, 1800, 2000, ['FN'])]
+  check('rooms of one name: floor, ceiling and furniture in groups of their own are one room on each storey, in any order',
+        [named.call(parts)[0], named.call(parts.reverse)[0].reverse], [['Bedroom'] * 3 + ['Bedroom (2)'] * 3, ['Bedroom (2)'] * 3 + ['Bedroom'] * 3])
+  two = [room.call(1, 0, 0, -12, 4000, 3000, 3021, %w[FL CL]), room.call(2, 0, 0, 2988, 4000, 3000, 3021, %w[FL CL])]
+  check('rooms of one name: two storeys whose ceiling and floor run into each other are two rooms; a number that a room of the model has is passed over',
+        named.call(two, ['Bedroom (2)'])[0], ['Bedroom', 'Bedroom (3)'])
+  wcs = [room.call(1, 0, 0, -12, 900, 1500, 12, ['FL']), room.call(2, 10_000, 0, -12, 900, 1500, 12, ['FL']), room.call(3, 10_000, 1490, 0, 900, 10)]
+  check('rooms of one name: two toilets 900 wide are two rooms, a wall goes with the nearest', named.call(wcs)[0], ['Bedroom', 'Bedroom (2)', 'Bedroom (2)'])
+  c = ctx
+  lv = [0, 30_000].map { |x| E.mt_room_key('', 'Level 1', room.call(x, x, 0, 0, 9000, 9000), Geom::Transformation.new, c) }
+  lv.each_with_index { |l, i| c['rows'][["FL-0#{i} T", E.mt_room_key(l, 'Bedroom', room.call(i + 1, i * 30_000, 0, 0, 4000, 3000), Geom::Transformation.new, c)]] = E.mt_new }
+  _same, split = E.mt_room_names(c)
+  check('rooms of one name: two blocks with a "Level 1" each', [c['rows'].keys.map { |k| k[1] }, split.map { |s| s['name'] }], [['Level 1 / Bedroom', 'Level 1 (2) / Bedroom'], ['Level 1']])
+
+  # floor, furniture and lights as groups of their own on two storeys, no ceiling drawn
+  parts = [room.call(1, 0, 0, -12, 4000, 3000, 12, ['FL']), room.call(2, 0, 0, 0, 3500, 2700, 2000, ['FN']), room.call(3, 1000, 1000, 2620, 2090, 1090, 80, ['LT']),
+           room.call(4, 0, 0, 3288, 4000, 3000, 12, ['FL']), room.call(5, 0, 0, 3300, 3500, 2700, 2000, ['FN']), room.call(6, 1000, 1000, 5920, 2090, 1090, 80, ['LT'])]
+  check('rooms of one name: lights belong to the floor below them, not to the storey above that is nearer',
+        [named.call(parts)[0], named.call(parts.reverse)[0].reverse], [['Bedroom'] * 3 + ['Bedroom (2)'] * 3, ['Bedroom (2)'] * 3 + ['Bedroom'] * 3])
+  parts = [room.call(1, 0, 0, -12, 4000, 3000, 92, ['FL']), room.call(2, 1500, 900, 0, 2000, 1800, 500, ['FN']), room.call(3, 1000, 1000, 2620, 2090, 1090, 80, ['LT'])]
+  check('rooms of one name: a floor, a low bed and the lights are one room', named.call(parts)[0], ['Bedroom'] * 3)
+  c = ctx
+  chairs = (0...3).map { |i| E.mt_room_key('', 'Chair', room.call(i, i * 900, 8000, 0, 550, 550, 800), Geom::Transformation.new, c) }
+  chairs.each_with_index { |k, i| c['untagged'][i] = { 'room' => k } }
+  bed, study = [room.call(8, 0, 0, 0, 4000, 3000), room.call(9, 500, 500, 0, 2500, 2000)].map { |g| E.mt_room_key('', 'Bedroom', g, Geom::Transformation.new, c) }
+  c['rows'][['FL-01 T', bed]] = E.mt_new
+  c['untagged'][9] = { 'room' => study }
+  c['room_recs'][bed] = { 'floor' => 12 }
+  same, split = E.mt_room_names(c)
+  check('things without a tag are no rooms: not numbered, not reported as shared, and the record of the room round them stays',
+        [c['untagged'].values.map { |u| u['room'] }, same, split, c['room_recs']], [%w[Chair Chair Chair Bedroom], [], [], { 'Bedroom' => { 'floor' => 12 } }])
+
+  # ---- 1.10 export_web_walk
+  doors = ['A-Cua', "C\u1EEDa ch\u00EDnh 1.4m", 'Door 900', 'cua_WC', 'Doors']
+  others = ['Cua so 1200', "C\u1EEDa s\u1ED5 P1", 'Window door', 'Indoor plant', 'Outdoor', 'Tủ']
+  check('web walk: doors by name (English, Vietnamese with or without accents); windows and "indoor" are not', [doors.map { |n| E.ww_door_name?(n) }, others.map { |n| E.ww_door_name?(n) }], [[true] * 5, [false] * 6])
 
   puts "\n#{@pass} PASS, #{@fail.size} FAIL"
   RESULT = { 'pass' => @pass, 'fail' => @fail }.freeze

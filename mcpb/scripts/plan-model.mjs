@@ -56,6 +56,29 @@ export class FakeModel {
     return i;
   }
 
+  /** A definition from points and polygons (indices of the points). */
+  mesh(pts, polys, name = '', group = true) {
+    const i = this.def(name, { group });
+    const p = pts.flat(), t = [], f = [], e = [], seen = new Map();
+    polys.forEach((q, face) => {
+      for (let k = 1; k + 1 < q.length; k++) t.push(q[0], q[k], q[k + 1]);
+      f.push(q.length - 2);
+      q.forEach((a, k) => {
+        const b = q[(k + 1) % q.length], key = `${Math.min(a, b)},${Math.max(a, b)}`;
+        if (seen.has(key)) e[seen.get(key) + 4] = face;
+        else { seen.set(key, e.length); e.push(a, b, 0, face, -1); }
+      });
+    });
+    this.geos[i] = { p, t, f, e };
+    Object.assign(this.defs[i], { nf: f.length, ne: e.length / 5, b: bounds(p), ob: bounds(p) });
+    return i;
+  }
+
+  /** A box, and a thing put into the model. */
+  box(...b) { return this.def('', { solids: [{ box: b }] }); }
+
+  add(def, o) { const k = this.kid(def, o); this.roots.push(k); return k; }
+
   /** An instance: at [x,y,z], turned by rot degrees about Z, mirrored (y -> -y before turning), scaled. */
   kid(def, { at = [0, 0, 0], rot = 0, mirror = false, scale = 1, name = '', tag = 'Untagged', mat = null, hid = false, t = null } = {}) {
     const c = Math.cos((rot * Math.PI) / 180), s = Math.sin((rot * Math.PI) / 180), m = mirror ? -1 : 1;
@@ -83,4 +106,34 @@ export function chair(M, names = ['预设图层', '黑金属', '黑塑料', 'LOG
   const base = M.def('', { solids: [{ cyl: [0, 0, 0, 300, 30, 24] }, { cyl: [0, 0, 30, 30, 390, 12] }] });
   const logo = M.def('', { solids: [{ box: [-200, 236, 700, 80, 6, 30] }] });
   return M.def('', { kids: [M.kid(seat, { name: names[0] }), M.kid(base, { name: names[1] }), M.kid(back, { name: names[2] }), M.kid(logo, { name: names[3] })] });
+}
+
+/** A room 6 x 4 m with a tray ceiling, lights, air grilles, furniture and a storey above (the ceiling plan). */
+export function ceilingRoom() {
+  const M = new FakeModel();
+  const box = (...b) => M.def('', { solids: [{ box: b }] });
+  const add = (def, o) => M.roots.push(M.kid(def, o));
+  // a room 6000 x 4000: board at 2700 with a tray 3000 x 2000 raised to 2850 (four boards round it, one above)
+  const cl = M.def('', { solids: [{ box: [0, 0, 2700, 6000, 1000, 12] }, { box: [0, 3000, 2700, 6000, 1000, 12] }, { box: [0, 1000, 2700, 1500, 2000, 12] }, { box: [4500, 1000, 2700, 1500, 2000, 12] }, { box: [1500, 1000, 2850, 3000, 2000, 12] }] });
+  add(cl, { name: 'CL-01 Living room - ceiling', tag: 'CL-01 Plasterboard' });
+  const down = M.def('Downlight 9W', { group: false, solids: [{ cyl: [0, 0, 2690, 45, 60, 24] }, { cyl: [0, 0, 2688, 30, 2, 24] }] });
+  for (const [x, y] of [[500, 500], [2000, 500], [4000, 500], [5500, 500], [500, 3500], [2000, 3500], [4000, 3500], [5500, 3500]]) add(down, { at: [x, y, 0], tag: 'LT-01 Downlight 9W' });
+  // a pendant: canopy, cord, shade
+  const pendant = M.def('Đèn thả bàn ăn', { group: false, solids: [{ cyl: [0, 0, 2830, 60, 20, 16] }, { cyl: [0, 0, 1900, 4, 930, 8] }, { cyl: [0, 0, 1600, 250, 300, 32] }] });
+  add(pendant, { at: [3000, 2000, 0] });
+  // LED strips in the tray, without a tag; a group of three grilles on EQ
+  add(M.def('', { solids: [{ box: [0, 0, 2800, 2900, 12, 8] }] }), { at: [1550, 1050, 0], name: 'LED dây hắt trần' });
+  const g1 = box(0, 0, 2690, 600, 150, 10);
+  add(M.def('', { kids: [M.kid(g1, { at: [600, 1500, 0] }), M.kid(g1, { at: [600, 2300, 0] }), M.kid(g1, { at: [4700, 1500, 0] })] }), { name: 'Miệng gió', tag: 'EQ-01 Miệng gió 600x150' });
+  // floor things: a sofa, a tall wardrobe with a top board, a floor lamp on LT, a wall cabinet without a name
+  add(box(0, 0, 0, 2000, 900, 800), { at: [1000, 2500, 0], name: 'Sofa' });
+  add(M.def('', { kids: [M.kid(box(0, 0, 0, 1800, 600, 2380)), M.kid(box(0, 0, 2380, 1800, 600, 20))] }), { at: [100, 3300, 0] });
+  add(box(0, 0, 0, 300, 300, 1600), { at: [5500, 3000, 0], name: 'Floor lamp', tag: 'LT-05 Floor lamp' });
+  add(box(0, 0, 0, 800, 350, 750), { at: [5000, 0, 1450] });
+  // the storey above: slab and a chair on it
+  add(box(0, 0, 3300, 6000, 4000, 150), { name: 'Sàn tầng 2' });
+  add(box(0, 0, 0, 500, 500, 800), { at: [3000, 1000, 3450] });
+  // walls
+  for (const b of [[-100, -100, 0, 6200, 100, 3300], [-100, 4000, 0, 6200, 100, 3300], [-100, 0, 0, 100, 4000, 3300], [6000, 0, 0, 100, 4000, 3300]]) add(box(...b), { name: 'Tường', tag: 'PA-01 Tường gạch' });
+  return M;
 }

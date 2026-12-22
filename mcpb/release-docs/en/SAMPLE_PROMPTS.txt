@@ -124,3 +124,13 @@ FURNITURE AS 2D SYMBOLS FOR A CAD PLAN (1.9)
   - Only the pieces inside the selected group, each selected group as one piece.
   - Which pieces have no name? Show me where they are, I will name them.
   - With AutoCAD MCP: insert D:/Export/furniture.dxf into the drawing as blocks, not exploded.
+  - Export the plan with the walls, columns, doors and glass too, and show me the picture. (1.10)
+  - Symbol 3 is a pouf and symbol 7 is a printer: use those names and export again. (1.10)
+  - Only the meeting room: the pieces between (0, 0) and (6000, 4000). (1.10)
+  - Export the wall I see when I look north in that room as an elevation, to D:/Export/meeting-north.dxf. (1.10)
+
+A WEB PAGE TO WALK THROUGH (1.10)
+  - Export this model as a web walk to D:/Web/Apartment and open a preview on this computer.
+  - Use only the scenes "Entrance", "Living room" and "Kitchen" as views, with the controls in English.
+  - Is the model light enough for a phone? Which components are the heaviest?
+  - Do it again with baked lighting (Blender is installed), lightmap 2048.

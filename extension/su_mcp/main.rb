@@ -23,7 +23,7 @@ end
 
 module KhuongDoan
   module SuMcp
-    VERSION      = '1.9.0'.freeze
+    VERSION      = '1.10.0'.freeze
     HOST         = '127.0.0.1'.freeze
     DEFAULT_PORT = 9876
     IN_TO_MM     = 25.4
@@ -328,7 +328,7 @@ module KhuongDoan
       ping model_info list_tags list_components list_materials selection_info plan_tree plan_geometry
       quantity_takeoff measure_tags create_box create_shape create_lines insert_component
       transform_entities set_material set_tag create_tags make_group delete_entities select_entities
-      create_room check_model create_scenes check_design export_for_render insert_furniture furnish
+      create_room check_model create_scenes check_design export_for_render export_web_walk insert_furniture furnish
       set_view export_png export_file save_model open_model new_model undo run_ruby
     ].freeze
 
@@ -658,15 +658,326 @@ module KhuongDoan
         'mat' => mat ? utf8(mat.display_name) : nil, 'hid' => mt_visible?(e, ctx) ? false : true, 't' => plan_matrix(tr) }
     end
 
-    # Each definition once: counts, the box of its own faces and edges, the moments of its own edge ends (for
-    # "the same shape" without reading the mesh) and its children.
+    # Says when something in the model changed, so that a second call can use the tree of the first one.
+    # (made on demand: the offline tests have no observers)
+    def self.plan_watch(m)
+      return false unless defined?(Sketchup::ModelObserver) && m.respond_to?(:add_observer)
+      unless defined?(PlanWatch)
+        const_set(:PlanWatch, Class.new(Sketchup::ModelObserver) do
+          %w[onTransactionStart onTransactionCommit onTransactionUndo onTransactionRedo onTransactionAbort onTransactionEmpty
+             onEraseAll onExplode onPlaceComponent onDeleteModel onActivePathChanged onAfterComponentSaveAs].each do |name|
+            define_method(name) { |*_args| KhuongDoan::SuMcp.plan_forget }
+          end
+        end)
+      end
+      @plan_observer ||= PlanWatch.new
+      m.remove_observer(@plan_observer)
+      m.add_observer(@plan_observer)
+      plan_watch_views
+      true
+    end
+
+    # A scene can show and hide things without any transaction; another model can come to the front.
+    def self.plan_watch_views
+      return if @plan_views
+      @plan_views = true
+      if defined?(Sketchup::Pages) && Sketchup::Pages.respond_to?(:add_frame_change_observer)
+        seen = Object.new
+        def seen.frameChange(*_args)
+          KhuongDoan::SuMcp.plan_forget
+        end
+        Sketchup::Pages.add_frame_change_observer(seen)
+      end
+      return unless defined?(Sketchup::AppObserver) && Sketchup.respond_to?(:add_observer)
+      app = Class.new(Sketchup::AppObserver) do
+        %w[onNewModel onOpenModel onActivateModel].each { |name| define_method(name) { |*_args| KhuongDoan::SuMcp.plan_forget } }
+      end
+      @plan_app = app.new
+      Sketchup.add_observer(@plan_app)
+    end
+
+    # Inside an open group or component SketchUp gives the places of its entities in model coordinates: what is read then is wrong.
+    def self.closed_model!
+      m = model
+      return unless m.respond_to?(:active_path) && m.active_path && !m.active_path.empty?
+      raise ArgumentError, 'A group or component is open for editing in SketchUp: close it (click outside it) and call again'
+    end
+
+    def self.plan_forget
+      @plan_tree = nil
+      @plan_kept = nil
+    end
+
+    # What the tree depends on and no transaction may tell: another file, another scene, tags switched on or off, things
+    # hidden or shown, other contents.
+    def self.plan_state(m, ctx)
+      page = m.respond_to?(:pages) && m.pages.respond_to?(:selected_page) ? m.pages.selected_page : nil
+      [m.object_id, m.path, ctx['hidden'], m.entities.size, page ? page.name : nil, m.layers.map { |l| [l.name, layer_shown?(l, ctx)] },
+       m.definitions.map do |d|
+         [d.entityID, d.name, d.entities.size, d.respond_to?(:instances) ? d.instances.map { |e| [e.entityID, e.hidden?] } : nil]
+       end].hash
+    end
+
+    # SketchUp keeps a Ruby object for every entity that was touched, and a collection walks all of them: with some
+    # millions of edges Ruby spends more time collecting than reading. Here it collects now and then instead.
+    def self.plan_sparing
+      off = GC.disable
+      @plan_work = 0
+      yield
+    ensure
+      GC.enable unless off
+    end
+
+    def self.plan_rest(n)
+      @plan_work = (@plan_work || 0) + n
+      return if @plan_work < 400_000
+      @plan_work = 0
+      off = GC.enable
+      GC.start(:full_mark => false)
+      GC.disable if off
+    end
+
+    # The faces, edges and children of a definition that are shown, each read once.
+    def self.plan_own(d, ctx)
+      faces = []
+      edges = []
+      kids = []
+      hid = {}.compare_by_identity
+      d.entities.each do |e|
+        if e.is_a?(Sketchup::Edge)
+          edges << e if ctx['hidden'] || layer_shown?(e.layer, ctx)
+        elsif e.is_a?(Sketchup::Face)
+          if mt_visible?(e, ctx)
+            faces << e
+          else
+            hid[e] = true
+          end
+        elsif mt_container?(e)
+          kids << e
+        end
+      end
+      # the edges of hidden faces only are left out; without hidden faces there is nothing to ask the edges
+      unless hid.empty?
+        edges = edges.reject do |e|
+          around = e.faces
+          !around.empty? && around.all? { |f| hid[f] }
+        end
+      end
+      [faces, edges, kids]
+    end
+
+    # One definition: { nf, ne, ob = the box of its edges, m = the moments of its edge ends (for "the same shape" without
+    # the mesh), k = a mark that changes with the mesh, kids } and, when the block says so (it gets the mark), its mesh.
+    # Every vertex is read once, and with to_a: arithmetic on the Length of a point is many times slower.
+    def self.plan_read(d, ctx)
+      own, lines, kids = plan_own(d, ctx)
+      plan_rest(own.size + lines.size)
+      seen = {}.compare_by_identity
+      pts = []
+      ends = []
+      edges = []
+      mark = 7
+      lines.each do |e|
+        v = e.start
+        i = seen[v]
+        unless i
+          i = seen[v] = ends.size
+          ends << 0
+          q = v.position.to_a
+          pts << (q[0].to_f * IN_TO_MM).round(2) << (q[1].to_f * IN_TO_MM).round(2) << (q[2].to_f * IN_TO_MM).round(2)
+        end
+        v = e.end
+        j = seen[v]
+        unless j
+          j = seen[v] = ends.size
+          ends << 0
+          q = v.position.to_a
+          pts << (q[0].to_f * IN_TO_MM).round(2) << (q[1].to_f * IN_TO_MM).round(2) << (q[2].to_f * IN_TO_MM).round(2)
+        end
+        ends[i] += 1
+        ends[j] += 1
+        flag = (e.soft? ? 1 : 0) | (e.smooth? ? 2 : 0) | (e.hidden? ? 4 : 0)
+        edges << i << j << flag << -1 << -1
+        mark = (mark * 31 + i * 8 + j * 64 + flag) & 0xFFFFFFFFFFF
+      end
+      m0 = m1 = m2 = m3 = m4 = m5 = m6 = m7 = m8 = m9 = 0.0
+      x0 = y0 = z0 = Float::INFINITY
+      x1 = y1 = z1 = -Float::INFINITY
+      k = 0
+      ends.each do |n|
+        x = pts[k]
+        y = pts[k + 1]
+        z = pts[k + 2]
+        k += 3
+        x0 = x if x < x0
+        x1 = x if x > x1
+        y0 = y if y < y0
+        y1 = y if y > y1
+        z0 = z if z < z0
+        z1 = z if z > z1
+        nx = n * x
+        ny = n * y
+        nz = n * z
+        m0 += n
+        m1 += nx
+        m2 += ny
+        m3 += nz
+        m4 += nx * x
+        m5 += nx * y
+        m6 += nx * z
+        m7 += ny * y
+        m8 += ny * z
+        m9 += nz * z
+        mark = (mark * 31 + ((x + 1009.37 * y + 10_177.13 * z) * 100).round) & 0xFFFFFFFFFFF
+      end
+      own.each do |f|
+        q = f.plane
+        mark = (mark * 31 + ((q[0].to_f + 2.7 * q[1].to_f + 5.3 * q[2].to_f + 11.9 * q[3].to_f) * 1000).round) & 0xFFFFFFFFFFF
+      end
+      # a door or window glued to a face cuts an opening that is no edge of the face: it moves with the component
+      kids.each do |e|
+        next unless e.respond_to?(:glued_to) && e.glued_to
+        mark = (mark * 31 + plan_definition(e).entityID) & 0xFFFFFFFFFFF
+        plan_matrix(e.transformation).each { |v| mark = (mark * 31 + (v * 100).round) & 0xFFFFFFFFFFF }
+      end
+      mark = mark.to_s(36)
+      row = { 'nf' => own.size, 'ne' => lines.size, 'ob' => ends.empty? ? nil : [x0, y0, z0, x1, y1, z1],
+              'm' => [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9].map { |v| v.round(3) }, 'k' => mark }
+      return [row, kids, nil] unless yield(mark)
+      tris = []
+      counts = []
+      fidx = {}.compare_by_identity
+      own.each do |f|
+        fidx[f] = counts.size
+        idx = f.vertices.map do |v|
+          i = seen[v]
+          unless i
+            i = seen[v] = pts.size / 3
+            q = v.position.to_a
+            pts << (q[0].to_f * IN_TO_MM).round(2) << (q[1].to_f * IN_TO_MM).round(2) << (q[2].to_f * IN_TO_MM).round(2)
+          end
+          i
+        end
+        if idx.size == 3 && kids.empty? # most faces of imported furniture: the face is its triangle
+          tris << idx[0] << idx[1] << idx[2]
+          counts << 1
+        else
+          own_tris = (idx.size < 6 && plan_fan(idx, pts, f.area.to_f * IN_TO_MM * IN_TO_MM)) || plan_face_mesh(f, idx, pts)
+          tris.concat(own_tris)
+          counts << own_tris.size / 3
+        end
+      end
+      k = 3
+      lines.each do |e|
+        around = e.faces
+        unless around.empty?
+          p = fidx[around[0]]
+          q = around[1] && fidx[around[1]]
+          p, q = around.map { |f| fidx[f] }.compact if p.nil? || q.nil? || around.size > 2
+          edges[k] = p if p
+          edges[k + 1] = q if q
+        end
+        k += 5
+      end
+      [row, kids, { 'p' => pts, 't' => tris, 'f' => counts, 'e' => edges, 'k' => mark }]
+    end
+
+    # The triangles of a face with 3 to 5 corners that has no corner turning inwards, else nil. Several times faster than
+    # Face#mesh, and boxes are made of such faces. area: a component glued to the face (a door in a wall) may cut an
+    # opening that is no loop of the face; only the area of the face tells.
+    def self.plan_fan(idx, pts, area)
+      ps = idx.map { |i| pts[i * 3, 3] }
+      n = ps.size
+      turns = Array.new(n) do |i|
+        a = ps[i - 1]
+        b = ps[i]
+        c = ps[(i + 1) % n]
+        ux = b[0] - a[0]
+        uy = b[1] - a[1]
+        uz = b[2] - a[2]
+        vx = c[0] - b[0]
+        vy = c[1] - b[1]
+        vz = c[2] - b[2]
+        [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
+      end
+      big = turns.max_by { |t| t[0] * t[0] + t[1] * t[1] + t[2] * t[2] }
+      bb = big[0] * big[0] + big[1] * big[1] + big[2] * big[2]
+      return nil if bb < 1e-6
+      # each corner turns the same way, or is straight
+      return nil unless turns.all? { |t| t[0] * big[0] + t[1] * big[1] + t[2] * big[2] >= -1e-6 * bb }
+      sum = [0, 1, 2].map { |k| turns_of_fan(ps, k) }
+      return nil if (Math.sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]) / 2.0 - area).abs > 1.0 + 1e-3 * area
+      out = []
+      (1..n - 2).each { |i| out << idx[0] << idx[i] << idx[i + 1] }
+      out
+    end
+
+    # Component k of twice the area vector of a polygon.
+    def self.turns_of_fan(ps, k)
+      a = (k + 1) % 3
+      b = (k + 2) % 3
+      o = ps[0]
+      s = 0.0
+      (1..ps.size - 2).each do |i|
+        p = ps[i]
+        q = ps[i + 1]
+        s += (p[a] - o[a]) * (q[b] - o[b]) - (p[b] - o[b]) * (q[a] - o[a])
+      end
+      s
+    end
+
+    def self.plan_face_mesh(f, idx, pts)
+      at = {}
+      idx.each { |i| at[pts[i * 3, 3]] ||= i }
+      mesh = f.mesh(0)
+      out = []
+      (1..mesh.count_polygons).each do |k|
+        tri = mesh.polygon_points_at(k)
+        next unless tri && tri.size == 3
+        tri.each do |q|
+          key = q.to_a.map { |c| (c.to_f * IN_TO_MM).round(2) }
+          i = at[key]
+          unless i
+            i = at[key] = pts.size / 3
+            pts.concat(key)
+          end
+          out << i
+        end
+      end
+      out
+    end
+
+    # Each definition once (plan_read) with its children. mesh: also read the meshes, kept for the plan_geometry calls
+    # that follow, but for the ones the server has already (have: "ref:mark").
     def self.cmd_plan_tree(p)
       m = model
-      # inside an open group or component SketchUp gives the places of its entities in model coordinates: the tree would be wrong
-      if m.respond_to?(:active_path) && m.active_path && !m.active_path.empty?
-        raise ArgumentError, 'A group or component is open for editing in SketchUp: close it (click outside it) and call again'
-      end
+      closed_model!
       ctx = { 'shown' => {}, 'hidden' => p['include_hidden'] ? true : false }
+      scope = nil
+      if p['selection']
+        scope = m.selection.to_a.select { |e| mt_container?(e) }.map(&:entityID)
+        raise ArgumentError, 'No group or component is selected in SketchUp' if scope.empty?
+      elsif p['entity_ids'] && !p['entity_ids'].empty?
+        scope = Array(p['entity_ids']).map(&:to_i)
+      end
+      state = plan_state(m, ctx)
+      # always the whole model: the server finds the entities asked for in it, each at its place (also inside other groups)
+      unless @plan_tree && @plan_tree[0] == state
+        plan_forget
+        have = Hash[Array(p['have']).map { |x| [x, true] }]
+        kept = {}
+        tree = plan_sparing { plan_whole(m, ctx, p['mesh'] ? true : false, have, kept) }
+        @plan_kept = [ctx['hidden'], kept] unless kept.empty?
+        @plan_tree = [state, tree] if plan_watch(m)
+        # the server fetches the meshes right away; what it did not take is not held for long
+        mine = @plan_kept
+        UI.start_timer(300, false) { @plan_kept = nil if @plan_kept.equal?(mine) } if mine && defined?(UI) && UI.respond_to?(:start_timer)
+        return tree.merge('scope' => scope)
+      end
+      @plan_tree[1].merge('scope' => scope)
+    end
+
+    def self.plan_whole(m, ctx, mesh, have, kept)
       defs = []
       index = {}
       faces = 0
@@ -676,137 +987,50 @@ module KhuongDoan
         return index[key] if index.key?(key)
         i = defs.size
         index[key] = i
-        row = { 'ref' => key, 'name' => utf8(d.name), 'group' => d.group? ? true : false }
-        defs << row
-        nf = 0
-        ne = 0
-        mo = Array.new(10, 0.0)
-        box = nil
-        kids = []
-        d.entities.each do |e|
-          if e.is_a?(Sketchup::Edge)
-            next unless ctx['hidden'] || layer_shown?(e.layer, ctx)
-            around = e.faces
-            next if !around.empty? && around.none? { |f| mt_visible?(f, ctx) } # the edge of hidden faces only
-            ne += 1
-            [e.start.position, e.end.position].each do |q|
-              x = q.x * IN_TO_MM
-              y = q.y * IN_TO_MM
-              z = q.z * IN_TO_MM
-              mo[0] += 1
-              mo[1] += x
-              mo[2] += y
-              mo[3] += z
-              mo[4] += x * x
-              mo[5] += x * y
-              mo[6] += x * z
-              mo[7] += y * y
-              mo[8] += y * z
-              mo[9] += z * z
-              if box
-                box[0] = x if x < box[0]
-                box[1] = y if y < box[1]
-                box[2] = z if z < box[2]
-                box[3] = x if x > box[3]
-                box[4] = y if y > box[4]
-                box[5] = z if z > box[5]
-              else
-                box = [x, y, z, x, y, z]
-              end
-            end
-          elsif e.is_a?(Sketchup::Face)
-            nf += 1 if mt_visible?(e, ctx)
-          elsif mt_container?(e)
-            kids << plan_kid(e, e.transformation, ctx, visit)
-          end
-        end
-        faces += nf
-        row['nf'] = nf
-        row['ne'] = ne
-        row['ob'] = box ? box.map { |v| v.round(2) } : nil
-        row['m'] = mo.map { |v| v.round(3) }
-        row['kids'] = kids
+        defs << nil
+        row, kids, geo = plan_read(d, ctx) { |mark| mesh && !have["#{key}:#{mark}"] }
+        kept[key] = geo if geo
+        faces += row['nf']
+        defs[i] = { 'ref' => key, 'name' => utf8(d.name), 'group' => d.group? ? true : false }.merge(row)
+        defs[i]['kids'] = kids.map { |e| plan_kid(e, e.transformation, ctx, visit) }
         i
       end
-      # always the whole model: the server finds the entities asked for in it, each at its place (also inside other groups)
-      roots = []
-      loose = 0
-      m.entities.each do |e|
-        if mt_container?(e)
-          roots << plan_kid(e, e.transformation, ctx, visit)
-        elsif e.is_a?(Sketchup::Face)
-          loose += 1
-        end
-      end
-      scope = nil
-      if p['selection']
-        scope = m.selection.to_a.select { |e| mt_container?(e) }.map(&:entityID)
-        raise ArgumentError, 'No group or component is selected in SketchUp' if scope.empty?
-      elsif p['entity_ids'] && !p['entity_ids'].empty?
-        scope = Array(p['entity_ids']).map(&:to_i)
-      end
-      { 'model' => utf8(m.title), 'unit' => 'mm', 'defs' => defs, 'roots' => roots, 'scope' => scope, 'loose_faces' => loose, 'faces' => faces,
+      # the model itself, read like a definition (ref 0): what is drawn outside any group is often the walls
+      top, kids, geo = plan_read(m, ctx) { |mark| mesh && !have["0:#{mark}"] }
+      kept[0] = geo if geo
+      roots = kids.map { |e| plan_kid(e, e.transformation, ctx, visit) }
+      { 'model' => utf8(m.title), 'unit' => 'mm', 'defs' => defs, 'roots' => roots, 'loose_faces' => top['nf'], 'faces' => faces,
+        'top' => { 'ref' => 0 }.merge(top),
         'materials' => m.materials.map { |x| utf8(x.display_name) }, 'tags' => m.layers.map { |l| utf8(l.name) } }
     end
 
     # The mesh of the definitions asked for (by the "ref" of plan_tree), in their own coordinates, mm:
     # p points, t triangles (3 point numbers each), f triangles per face, e edges [a, b, flags, face, face]
-    # (flags: 1 soft, 2 smooth, 4 hidden; face -1 = none).
+    # (flags: 1 soft, 2 smooth, 4 hidden; face -1 = none), k its mark (another one than in the tree: the model changed since).
     def self.cmd_plan_geometry(p)
+      closed_model!
       refs = Array(p['defs']).map(&:to_i)
       raise ArgumentError, 'defs: the "ref" numbers of plan_tree' if refs.empty?
       ctx = { 'shown' => {}, 'hidden' => p['include_hidden'] ? true : false }
-      by = {}
-      model.definitions.each { |d| by[d.entityID] = d }
+      kept = @plan_kept && @plan_kept[0] == ctx['hidden'] ? @plan_kept[1] : {}
+      by = nil
       out = {}
-      refs.each do |ref|
-        d = by[ref]
-        raise ArgumentError, "Definition #{ref} not found: the model changed, read the tree again" unless d
-        out[ref.to_s] = plan_mesh(d, ctx)
+      plan_sparing do
+        refs.each do |ref|
+          geo = kept.delete(ref)
+          unless geo
+            unless by
+              by = { 0 => model }
+              model.definitions.each { |d| by[d.entityID] = d }
+            end
+            d = by[ref]
+            raise ArgumentError, "Definition #{ref} not found: the model changed, read the tree again" unless d
+            geo = plan_read(d, ctx) { true }[2]
+          end
+          out[ref.to_s] = geo
+        end
       end
       { 'geo' => out }
-    end
-
-    def self.plan_mesh(d, ctx)
-      pts = []
-      vidx = {}
-      add = lambda do |q|
-        key = [(q.x * IN_TO_MM).round(2), (q.y * IN_TO_MM).round(2), (q.z * IN_TO_MM).round(2)]
-        i = vidx[key]
-        unless i
-          i = pts.size / 3
-          vidx[key] = i
-          pts.concat(key)
-        end
-        i
-      end
-      tris = []
-      counts = []
-      fidx = {}
-      d.entities.each do |e|
-        next unless e.is_a?(Sketchup::Face) && mt_visible?(e, ctx)
-        mesh = e.mesh(0)
-        n = 0
-        (1..mesh.count_polygons).each do |i|
-          tri = mesh.polygon_points_at(i)
-          next unless tri && tri.size == 3
-          tris << add.call(tri[0]) << add.call(tri[1]) << add.call(tri[2])
-          n += 1
-        end
-        fidx[e] = counts.size
-        counts << n
-      end
-      edges = []
-      d.entities.each do |e|
-        next unless e.is_a?(Sketchup::Edge)
-        next unless ctx['hidden'] || layer_shown?(e.layer, ctx)
-        all = e.faces
-        fs = all.map { |f| fidx[f] }.compact
-        next if !all.empty? && fs.empty? # the edge of hidden faces only
-        flag = (e.soft? ? 1 : 0) | (e.smooth? ? 2 : 0) | (e.hidden? ? 4 : 0)
-        edges << add.call(e.start.position) << add.call(e.end.position) << flag << (fs[0] || -1) << (fs[1] || -1)
-      end
-      { 'p' => pts, 't' => tris, 'f' => counts, 'e' => edges }
     end
 
     # Quantity takeoff: walks the whole model recursively, sums face area (m2),
@@ -881,7 +1105,8 @@ module KhuongDoan
     #                its non-vertical faces at their real area, halved when it is closed;
     #   sheet_area - THIN pieces (thickness <= thin_ratio x their smaller in-plane size, and <= max_thickness):
     #                area of one side (the smaller side when they differ, so an opening cut in one face only is
-    #                deducted); a curved or segmented piece: half its vertical faces;
+    #                deducted); a wall that turns (curved, segmented, an L), drawn as a solid: one of its long sides
+    #                (mt_ribbon), else half its vertical faces;
     #   wall_area  - sheet_area of the thin pieces that stand upright (walls, partitions, glass, cladding);
     #   side_area  - total area of vertical faces;
     #   length     - a straight run: its longest size; a run around a room made with Follow Me: its swept
@@ -970,8 +1195,8 @@ module KhuongDoan
         # codes measured as surfaces (nil = every tag); codes of the doors and windows looked for in uncut walls
         'real_codes' => p['real_codes'].is_a?(Array) ? p['real_codes'].map { |c| c.to_s.upcase } : nil,
         'open_codes' => Array(p['opening_codes']).map { |c| c.to_s.upcase },
-        'rays' => 0, 'boxes' => {}, 'walls' => [], 'doors' => [], 'room_recs' => {},
-        'room_groups' => Hash.new(0), 'capped' => {} }
+        'rays' => 0, 'boxes' => {}, 'held' => {}, 'walls' => [], 'doors' => [], 'room_recs' => {},
+        'room_groups' => [], 'capped' => {} }
     end
 
     def self.cmd_measure_tags(p)
@@ -1006,9 +1231,8 @@ module KhuongDoan
       mt_walk(roots, tr, key, counted, ctx, nil, room, nil, false, nil, true)
       mt_finish_runs(ctx)
       mt_uncut(ctx)
-      # rooms with the same name are one room in the table: what create_room recorded for one of them is no check
-      same = ctx['room_groups'].select { |n, c| c > 1 && ctx['rows'].any? { |(_t, rm), _a| rm == n } }
-      same.each_key { |n| ctx['room_recs'].delete(n) }
+      # rooms of one name: several groups that are one room, and rooms in different places
+      same, split = mt_room_names(ctx)
       # rows are kept per [tag, room]; the per-tag rows add up the rooms
       per_tag = {}
       ctx['rows'].each { |(tag, _room), a| mt_merge(per_tag[tag] ||= mt_new, a) }
@@ -1019,7 +1243,7 @@ module KhuongDoan
             'thin_ratio' => ratio, 'max_thickness_mm' => max_t, 'selection_only' => sel,
             'min_deduction_m2' => ctx['min_ded'], 'exposure_tests' => [ctx['rays'], MAX_RAYS].min,
             'exposure_tests_skipped' => [ctx['rays'] - MAX_RAYS, 0].max,
-            'duplicate_rooms' => same.map { |n, c| { 'room' => n, 'groups' => c } },
+            'duplicate_rooms' => same, 'split_rooms' => split,
             # lists that were cut short: doors (2000), walls (5000) for the uncut-wall check, pieces (300 per row)
             'capped' => ctx['capped'].keys,
             # what create_room worked out for the rooms it built (a cross-check for the measured quantities)
@@ -1120,6 +1344,176 @@ module KhuongDoan
       own || key || 'Untagged'
     end
 
+    # A room group met by the walk goes by a mark of its own until all of them are known (mt_room_names).
+    ROOM_MARK = "\u0001".freeze
+
+    def self.mt_room_key(room, nm, e, wt, ctx)
+      bb = e.definition.bounds
+      box = nil
+      unless bb.empty?
+        pts = (0..7).map { |i| bb.corner(i).transform(wt) }
+        box = [pts.map(&:x).min, pts.map(&:y).min, pts.map(&:z).min, pts.map(&:x).max, pts.map(&:y).max, pts.map(&:z).max].map { |v| v * 25.4 }
+      end
+      codes = mt_held(e.definition, ctx)
+      key = "#{room.empty? ? nm : "#{room} / #{nm}"}#{ROOM_MARK}#{ctx['room_groups'].size}"
+      ctx['room_groups'] << { 'key' => key, 'in' => room, 'name' => nm, 'id' => e.entityID, 'box' => box,
+                              'fl' => codes.include?('FL'), 'cl' => codes.include?('CL') || codes.include?('CO') }
+      key
+    end
+
+    # The codes of the visible tagged objects in a definition, at any depth.
+    def self.mt_held(defn, ctx)
+      memo = ctx['held']
+      return memo[defn] if memo.key?(defn)
+      memo[defn] = []
+      out = []
+      defn.entities.each do |x|
+        next unless mt_container?(x) && mt_visible?(x, ctx)
+        out << mt_code(utf8(x.layer.name), ctx) unless untagged?(x.layer)
+        out.concat(mt_held(x.definition, ctx))
+      end
+      memo[defn] = out.compact.uniq
+    end
+
+    # The names of the room groups in the table: their own, or "Bedroom (2)" when another room of that name lies somewhere
+    # else (a number no room of the model has). Groups without a row of the table (loose chairs) are no rooms: they are not
+    # numbered. Rewrites the rows, the untagged places and the records of create_room.
+    # Returns [rooms made of several groups, names shared by several rooms].
+    def self.mt_room_names(ctx)
+      used = {}
+      ctx['rows'].each_key { |_t, rm| used[rm] = true }
+      groups = ctx['room_groups']
+      # (a level counts when a room in it does; the groups of a level come before the rooms in it)
+      groups.reverse_each { |g| used[g['in']] = true if used[g['key']] }
+      final = {}
+      full = lambda { |g| r = final[g['in']] || g['in']; r.empty? ? g['name'] : "#{r} / #{g['name']}" }
+      gone = []
+      left = groups.select { |g| used[g['key']] }
+      same = []
+      split = []
+      until left.empty?
+        now, left = left.partition { |g| !g['in'].include?(ROOM_MARK) || final.key?(g['in']) }
+        break if now.empty?
+        lists = now.group_by { |g| full.call(g) }
+        taken = {}
+        used.each_key { |rm| taken[rm] = true }
+        lists.each_key { |n| taken[n] = true }
+        lists.each do |n, list|
+          k = 1
+          names = mt_same_rooms(list).each_with_index.map do |one, i|
+            key = n
+            if i > 0
+              k += 1
+              k += 1 while taken["#{n} (#{k})"]
+              key = "#{n} (#{k})"
+            end
+            one.each { |g| final[g['key']] = key }
+            if one.size > 1
+              same << [one, key]
+              gone.concat(one) # what create_room recorded for one of them is no check
+            end
+            { 'room' => key, 'id' => one.first['id'] }
+          end
+          split << { 'name' => n, 'rooms' => names } if names.size > 1
+        end
+      end
+      groups.each { |g| final[g['key']] ||= full.call(g) }
+      name = lambda { |rm| final[rm] || rm }
+      rows = {}
+      ctx['rows'].each do |(tag, rm), a|
+        k = [tag, name.call(rm)]
+        rows[k] ? mt_merge(rows[k], a) : rows[k] = a
+      end
+      direct = {}
+      ctx['rows'].each_key { |_t, rm| direct[rm] = true }
+      ctx['rows'] = rows
+      ctx['untagged'].each_value { |u| u['room'] = name.call(u['room']) }
+      gone.each { |g| ctx['room_recs'].delete(g['key']) }
+      recs = {}
+      ctx['room_recs'].each { |rm, q| recs[name.call(rm)] ||= q if used[rm] }
+      ctx['room_recs'] = recs
+      [same.map { |one, key| [one.select { |g| direct[g['key']] }, key] }.select { |l, _k| l.size > 1 }.map { |l, key| { 'room' => key, 'groups' => l.size } }, split]
+    end
+
+    # The groups of one name, told apart by place: [[groups of one room], ...]. One room: groups that overlap in plan and in
+    # height (its finishes and its furniture); a flat one (a floor, a ceiling, a bed) goes with what stands on it, hangs over
+    # it or lies under it; a strip (one wall, a curtain) with the nearest room.
+    def self.mt_same_rooms(list)
+      return [list] if list.size < 2
+      n = list.size
+      box = list.map { |g| g['box'] }
+      kind = box.map { |b| b && ([b[3] - b[0], b[4] - b[1]].min < 500 ? :strip : (b[5] - b[2] < 1000 ? :flat : :tall)) }
+      wide = (0...n).select { |i| kind[i] == :flat || kind[i] == :tall }
+      return [list] if wide.empty?
+      up = (0...n).to_a
+      root = lambda do |i|
+        i = up[i] until up[i] == i
+        i
+      end
+      join = lambda do |i, j|
+        a, b = [root.call(i), root.call(j)].minmax
+        up[b] = a
+      end
+      near = Hash.new { |h, k| h[k] = [] } # the groups that overlap in plan
+      row = wide.sort_by { |i| box[i][0] }
+      row.each_with_index do |i, q|
+        a = box[i]
+        row[(q + 1)..-1].each do |j|
+          b = box[j]
+          break if b[0] >= a[3]
+          w = [a[3], b[3]].min - [a[0], b[0]].max
+          d = [a[4], b[4]].min - [a[1], b[1]].max
+          next unless w > 0 && d > 0 && w * d >= 0.2 * [(a[3] - a[0]) * (a[4] - a[1]), (b[3] - b[0]) * (b[4] - b[1])].min
+          near[i] << j
+          near[j] << i
+        end
+      end
+      # nothing of a room lies under its floor or over its ceiling
+      fits = lambda do |i, j|
+        mid = (box[j][2] + box[j][5]) / 2.0
+        !(list[i]['fl'] && mid < box[i][2] - 1) && !(list[i]['cl'] && mid > box[i][5] + 1)
+      end
+      what = (0...n).map { |i| kind[i] != :flat || list[i]['fl'] == list[i]['cl'] ? nil : (list[i]['fl'] ? :floor : :ceiling) }
+      wide.each do |i|
+        a = box[i]
+        if kind[i] == :tall
+          near[i].each do |j|
+            b = box[j]
+            join.call(i, j) if kind[j] == :tall && [a[5], b[5]].min - [a[2], b[2]].max >= 0.2 * [a[5] - a[2], b[5] - b[2]].min
+          end
+          next
+        end
+        found = near[i].map do |j|
+          b = box[j]
+          gap = [b[2] - a[5], a[2] - b[5], 0.0].max
+          if what[i] && what[i] == what[j] && gap < 1500 # two levels of a floor, a dropped ceiling
+            [gap, j]
+          elsif what[i] && what[j] && what[i] != what[j]
+            gap >= 1500 && gap <= 8000 && fits.call(i, j) && fits.call(j, i) ? [gap, j] : nil
+          else
+            gap < 2000 && fits.call(i, j) && fits.call(j, i) ? [gap, j] : nil
+          end
+        end.compact.sort
+        # what hangs over a room (its lights, its ceiling) belongs to the floor below it, whatever stands nearer upstairs
+        mid = (a[2] + a[5]) / 2.0
+        under = what[i] == :floor ? nil : near[i].select { |j| list[j]['fl'] && box[j][2] <= mid && mid - box[j][2] <= (what[i] ? 8000 : 5000) && fits.call(j, i) }.max_by { |j| box[j][2] }
+        join.call(i, under) if under
+        found.each_with_index { |(gap, j), q| join.call(i, j) if (q.zero? && under.nil?) || gap <= 50 }
+      end
+      (0...n).each do |i|
+        next unless kind[i] == :strip
+        a = box[i]
+        best = wide.min_by do |j|
+          b = box[j]
+          d = [0, 1, 2].map { |q| [b[q] - a[q + 3], a[q] - b[q + 3], 0.0].max }
+          [Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).round, [a[2], b[2]].max - [a[5], b[5]].min]
+        end
+        up[i] = root.call(best)
+      end
+      (0...n).each { |i| up[i] = root.call(wide.first) if box[i].nil? }
+      (0...n).group_by { |i| root.call(i) }.values.sort_by(&:first).map { |l| l.map { |i| list[i] } }
+    end
+
     # Does a definition hold (at any depth, visible) an object with a code tag? (rooms and levels do)
     def self.mt_holds_code?(defn, ctx)
       memo = ctx['holds']
@@ -1181,10 +1575,9 @@ module KhuongDoan
           # not a BOQ item: a named one is a room (a level when it only holds rooms), unless it is a part of an
           # untagged assembly; any other one is transparent
           if !nm.empty? && (room.empty? || pure) && (culprit.nil? || mt_holds_code?(defn, ctx))
-            rname = room.empty? ? nm : "#{room} / #{nm}"
-            ctx['room_groups'][rname] += 1
+            rname = mt_room_key(room, nm, e, wt, ctx)
             rec = e.get_attribute('su_mcp', 'room_q')
-            if rec.is_a?(String) && !ctx['room_recs'].key?(rname)
+            if rec.is_a?(String)
               q = begin
                 JSON.parse(rec)
               rescue StandardError
@@ -1443,8 +1836,12 @@ module KhuongDoan
     # Openings cut into an edge of a piece (a door in a wall, a recess at the side of a floor): the parts of its outline
     # that leave one side of the piece's box and come back to the same side. Square inches. A bite out of a corner
     # (it ends on another side) is not taken for an opening: the piece may simply be L-shaped.
-    def self.mt_notches(lp, pos, u, v, lo1, hi1, lo2, hi2)
-      pts = lp.vertices.map { |vx| q = pos[vx]; [dot(q, u), dot(q, v)] }
+    # which: the sides looked at (0 bottom, 1 top, 2 and 3 the ends).
+    def self.mt_notches(lp, pos, u, v, lo1, hi1, lo2, hi2, which = [0, 1, 2, 3])
+      mt_notch_areas(lp.vertices.map { |vx| q = pos[vx]; [dot(q, u), dot(q, v)] }, lo1, hi1, lo2, hi2, which)
+    end
+
+    def self.mt_notch_areas(pts, lo1, hi1, lo2, hi2, which = [0, 1, 2, 3])
       m = pts.size
       return [] if m < 6
       area2 = 0.0
@@ -1452,7 +1849,7 @@ module KhuongDoan
       pts.reverse! if area2 < 0 # counter-clockwise from here on
       tol = FLAT_TOL
       sides = [lambda { |p| (p[1] - lo2).abs < tol }, lambda { |p| (p[1] - hi2).abs < tol },
-               lambda { |p| (p[0] - lo1).abs < tol }, lambda { |p| (p[0] - hi1).abs < tol }]
+               lambda { |p| (p[0] - lo1).abs < tol }, lambda { |p| (p[0] - hi1).abs < tol }].values_at(*which)
       out = []
       sides.each do |side|
         flags = pts.map { |p| side.call(p) }
@@ -1479,6 +1876,242 @@ module KhuongDoan
         end
       end
       out
+    end
+
+    # A wall that turns (curved, segmented, an L or a U) drawn as a solid: its two long sides, told apart from its ends and
+    # the jambs of its openings (faces as wide as the wall is thick, between two faces that look opposite ways).
+    # { 'a', 'b' => faces of each side, 'l' => ends and jambs, 'one' => m2 of one side, the mean of both, 't' => thickness },
+    # or nil when the piece is not a wall of one thickness.
+    def self.mt_ribbon(faces, idx, normals, areas, pos, height, vol, max_t)
+      up = (0...faces.size).select { |i| normals[i].z.abs < 0.17 }
+      return nil if up.size < 6 || height < FLAT_TOL
+      upright = {}
+      up.each { |i| upright[i] = true }
+      side = {} # the upright faces met at the upright edges of a face
+      all = {}  # ... at any of its edges
+      up.each do |i|
+        side[i] = []
+        all[i] = []
+        faces[i].edges.each do |e|
+          p = pos[e.start]
+          q = pos[e.end]
+          l = p.distance(q)
+          next unless l > 0
+          e.faces.each do |g|
+            j = idx[g]
+            next if j.nil? || j == i || !upright[j]
+            all[i] << j
+            side[i] << j if (p.z - q.z).abs > 0.7 * l
+          end
+        end
+      end
+      width = {}
+      ends = {}
+      up.each do |i|
+        w = normals[i]
+        l = Math.sqrt(w.x * w.x + w.y * w.y)
+        along = faces[i].vertices.map { |vx| (pos[vx].y * w.x - pos[vx].x * w.y) / l }
+        width[i] = along.max - along.min
+        next if width[i] > max_t
+        nb = side[i].uniq.select { |j| dot(w, normals[j]).abs < 0.75 } # (an end may be cut at an angle)
+        pair = nb.combination(2).find { |j, k| dot(normals[j], normals[k]) < -0.7 }
+        ends[i] = pair if pair
+      end
+      total = up.inject(0.0) { |s, i| s + areas[i] / IN2_TO_M2 }
+      t = if vol > 0
+            2 * vol / total
+          elsif !ends.empty?
+            ends.keys.map { |i| width[i] }.min
+          end
+      # (an open casing round a plinth or a half wall is measured on every side: only a board without its underside is a solid)
+      return nil if t.nil? || t > (vol > 0 ? max_t : [max_t, 50 / 25.4].min)
+      ends.delete_if { |i, _| width[i] > 1.5 * t + FLAT_TOL }
+      comp = {}
+      n = 0
+      up.each do |f0|
+        next if ends[f0] || comp[f0]
+        comp[f0] = n
+        q = [f0]
+        until q.empty?
+          all[q.pop].each do |j|
+            next if ends[j] || comp[j]
+            comp[j] = n
+            q << j
+          end
+        end
+        n += 1
+      end
+      return nil if n < 2
+      color = { 0 => 0 }
+      if ends.empty?
+        return nil unless n == 2 # a ring: its outer and its inner side
+        color[1] = 1
+      else
+        links = ends.values.map { |j, k| [comp[j], comp[k]] }
+        return nil if links.any? { |x, y| x.nil? || y.nil? || x == y }
+        links = links.uniq
+        loop do
+          open = links.find { |x, y| color.key?(x) != color.key?(y) }
+          break unless open
+          x, y = color.key?(open[0]) ? open : open.reverse
+          color[y] = 1 - color[x]
+        end
+        return nil if color.size < n || links.any? { |x, y| color[x] == color[y] }
+      end
+      sides = [[], []]
+      comp.each { |i, c| sides[color[c]] << i }
+      a, b = sides.map { |l| l.inject(0.0) { |s, i| s + areas[i] } }
+      one = (a + b) / 2.0
+      return nil if [a, b].min < 0.5 * [a, b].max || one / IN2_TO_M2 / height < 3 * t
+      if vol <= 0
+        lid = (0...faces.size).inject(0.0) { |s, i| normals[i].z.abs > 0.7 ? s + areas[i] / IN2_TO_M2 : s }
+        return nil if lid < 0.7 * t * one / IN2_TO_M2 / height
+      end
+      { 'a' => sides[0], 'b' => sides[1], 'l' => ends.keys, 'one' => one, 't' => t }
+    end
+
+    # Is a hole closed by a recess (a niche)? A face that looks the same way lies behind its middle, less than the thickness of
+    # the piece away: not the far wall of the room. vs: the corners of the hole; n: the way its face looks; skip: faces not asked.
+    def self.mt_recess?(faces, normals, pos, vs, n, t, skip)
+      ctr = Geom::Point3d.new(*[:x, :y, :z].map { |c| vs.inject(0.0) { |s, vx| s + vx.position.send(c) } / vs.size })
+      faces.each_with_index.any? do |g, j|
+        next false if skip[j] || dot(normals[j], n) < 0.95
+        off = dot(pos[g.vertices.first], normals[j])
+        next false if vs.map { |vx| (off - dot(pos[vx], normals[j])).abs }.min > t + FLAT_TOL # (from its nearest corner: a curve)
+        [Sketchup::Face::PointInside, Sketchup::Face::PointOnEdge, Sketchup::Face::PointOnVertex].include?(g.classify_point(ctr.project_to_plane(g.plane)))
+      end
+    end
+
+    # The holes in face i of a piece t thick (m2): inner loops no face of the piece fills, and no recess behind them.
+    def self.mt_holes(faces, i, idx, normals, pos, t)
+      f = faces[i]
+      n = normals[i]
+      off = dot(pos[f.vertices.first], n)
+      out = []
+      f.loops.each do |lp|
+        next if lp.outer?
+        filled = lp.edges.any? do |e2|
+          e2.faces.any? do |g|
+            j = idx[g]
+            j && j != i && dot(normals[j], n).abs > 0.99 && (dot(pos[g.vertices.first], n) - off).abs < FLAT_TOL
+          end
+        end
+        filled ||= mt_recess?(faces, normals, pos, lp.vertices, n, t, { i => true })
+        out << mt_loop_area(lp, pos) * IN2_TO_M2 unless filled
+      end
+      out
+    end
+
+    # The openings in one long side of a wall that turns (m2), from the border of its faces taken together: an opening that
+    # crosses several faces of a curve is one. Lengths run along the wall. At the top each face is looked at by itself: a wall
+    # can have a lower leg between two others.
+    def self.mt_side_openings(faces, list, idx, normals, pos, t)
+      on = {}
+      list.each { |i| on[i] = true }
+      # the narrow sides of a niche (they stand between two faces that look the same way) are not part of the long side
+      list = list.reject do |i|
+        w = normals[i]
+        along = faces[i].vertices.map { |vx| pos[vx].y * w.x - pos[vx].x * w.y }
+        next false if along.max - along.min > 1.5 * t + FLAT_TOL
+        nb = mt_neighbours(faces, idx, i).select { |j| on[j] && dot(w, normals[j]).abs < 0.75 }
+        nb.combination(2).any? { |j, k| dot(normals[j], normals[k]) > 0.7 }
+      end
+      on = {}
+      list.each { |i| on[i] = true }
+      part = {} # the faces that hang together
+      list.each do |i0|
+        next if part[i0]
+        part[i0] = i0
+        q = [i0]
+        until q.empty?
+          mt_neighbours(faces, idx, q.pop).each do |j|
+            next if !on[j] || part[j]
+            part[j] = i0
+            q << j
+          end
+        end
+      end
+      out = []
+      list.group_by { |i| part[i] }.each_value do |one|
+        # the edges with one face of the side, each with the direction of the wall there
+        border = []
+        at = Hash.new { |h, k| h[k] = [] }
+        one.each do |i|
+          w = normals[i]
+          l = Math.sqrt(w.x * w.x + w.y * w.y)
+          faces[i].edges.each do |e|
+            next unless e.faces.count { |g| idx[g] && on[idx[g]] } == 1
+            at[e.start] << border.size
+            at[e.end] << border.size
+            border << [e, -w.y / l, w.x / l, w]
+          end
+        end
+        seen = {}
+        flat = []  # outlines that close along the wall: [length, height] of their corners, the corners, the way it looks
+        round = [] # the lower and the upper border of a wall that runs round a room
+        border.each_index do |k0|
+          next if seen[k0]
+          first = v = border[k0][0].start
+          k = k0
+          s = 0.0
+          pts = []
+          vs = []
+          look = Geom::Vector3d.new(0, 0, 0)
+          until k.nil?
+            seen[k] = true
+            e, ax, ay, w = border[k]
+            vs << v
+            look = Geom::Vector3d.new(look.x + w.x, look.y + w.y, look.z + w.z)
+            nx = e.start == v ? e.end : e.start
+            pa = pos[v]
+            pb = pos[nx]
+            pts << [s, pa.z]
+            s += (pb.x - pa.x) * ax + (pb.y - pa.y) * ay
+            v = nx
+            break if v == first
+            k = at[v].find { |x| !seen[x] }
+          end
+          next unless v == first && pts.size > 2
+          s.abs > 1 ? round << [pts, s] : flat << [pts, vs, look]
+        end
+        size = lambda { |pts| m = pts.size; (0...m).inject(0.0) { |t, i| p = pts[i]; q = pts[(i + 1) % m]; t + p[0] * q[1] - q[0] * p[1] }.abs / 2.0 }
+        if round.empty?
+          most = flat.max_by { |pts, _vs, _w| size.call(pts) }
+          next if most.nil?
+          flat.delete(most)
+          outer = most[0]
+          ls = outer.map(&:first)
+          zs = outer.map(&:last)
+          out.concat(mt_notch_areas(outer, ls.min, ls.max, zs.min, zs.max, [0, 2, 3]))
+        end
+        one.each { |i| out.concat(mt_notches(faces[i].outer_loop, pos, *mt_flat(faces[i], normals[i], pos), [1])) }
+        base = round.map { |pts, _s| pts.map(&:last).min }.min
+        round.each do |pts, s|
+          next if (pts.map(&:last).min - base).abs > FLAT_TOL # its upper border
+          from = pts.index { |p| (p[1] - base).abs < FLAT_TOL }
+          turn = pts[from..-1] + (pts[0..from]).map { |p| [p[0] + s, p[1]] }
+          run = 0.0
+          turn.each_cons(2) do |p, q|
+            run += ((p[1] + q[1]) / 2.0 - base) * (q[0] - p[0])
+            next unless (q[1] - base).abs < FLAT_TOL
+            out << run.abs if run.abs > 1e-6
+            run = 0.0
+          end
+        end
+        skip = {}
+        one.each { |i| skip[i] = true }
+        flat.each { |pts, vs, w| out << size.call(pts) unless mt_recess?(faces, normals, pos, vs, w.normalize, t, skip) }
+      end
+      out.select { |x| x > 1e-3 }.map { |x| x * IN2_TO_M2 }
+    end
+
+    # An upright face of a turning wall in its own axes: [along, up, from, to, bottom, top].
+    def self.mt_flat(f, w, pos)
+      l = Math.sqrt(w.x * w.x + w.y * w.y)
+      along = Geom::Vector3d.new(-w.y / l, w.x / l, 0)
+      s = f.vertices.map { |vx| dot(pos[vx], along) }
+      z = f.vertices.map { |vx| pos[vx].z }
+      [along, Geom::Vector3d.new(0, 0, 1), s.min, s.max, z.min, z.max]
     end
 
     # One piece: faces with the same tag in one container that share edges. standalone = the faces carry their
@@ -1654,11 +2287,14 @@ module KhuongDoan
         end
         open_skin = tot > 0 && Math.sqrt(vx * vx + vy * vy) > 0.3 * tot
       end
+      # (a dropped ceiling box or a kerb that turns keeps its undersides, tops and drops)
+      ribbon = surf && upright && (curved || !thin) && !open_skin && !%w[CL FL].include?(code) ? mt_ribbon(faces, idx, normals, areas, pos, zmax - zmin, vol, ctx['max_t']) : nil
+      wrapped = false if ribbon
       lining = thin && owner && owner.get_attribute('su_mcp', 'part') == 'reveal'
       # the faces measured as the wall side of an upright piece (below): not also its risers or exposed sides
       as_wall = faces.each_index.map do |i|
         next false if strip[i] || lining || !upright || normals[i].z.abs >= 0.17
-        wrapped || (thin && (curved || dot(normals[i], n).abs > 0.99))
+        wrapped || ribbon || (thin && (curved || dot(normals[i], n).abs > 0.99))
       end
       faces.each_index do |i|
         if cls[i] == :u
@@ -1705,7 +2341,23 @@ module KhuongDoan
       # ---- an upright piece (a wall): its returns and reveals, i.e. the faces across it between two levels of one side
       # (a niche, a pilaster, a panel wrapped into an opening), and its free ends and jambs when nothing hides them
       reveal = 0.0
-      if upright && thin && surf
+      facing = nil
+      if ribbon
+        # a finish: the side that looks into the room, when only one does; a partition: the mean of its two sides
+        one = ribbon['one']
+        if code == 'WL'
+          look = %w[a b].map { |s| ribbon[s].sort_by { |i| -areas[i] }.first(3).any? { |i| mt_exposed?(faces[i], tr, normals[i], !closed, ctx) } }
+          facing = look[0] ? 'a' : 'b' if look[0] != look[1]
+          one = ribbon[facing].inject(0.0) { |s, i| s + areas[i] } if facing
+        end
+        faces.each_index do |i|
+          next if strip[i]
+          level = normals[i].z.abs > 0.7
+          next unless level || ribbon['l'].include?(i)
+          next if level && faces[i].vertices.all? { |vx| pos[vx].z - zmin < FLAT_TOL || zmax - pos[vx].z < FLAT_TOL }
+          reveal += areas[i] if mt_exposed?(faces[i], tr, normals[i], !closed, ctx)
+        end
+      elsif upright && thin && surf
         clf = faces.each_index.map do |i|
           next nil if strip[i]
           c = dot(normals[i], n)
@@ -1749,39 +2401,27 @@ module KhuongDoan
       # ---- openings in the main side of a thin piece: holes (inner loops no face of the piece fills) and notches cut
       # into an edge; the ones smaller than min_deduction are not deducted (kept in the quantity by the server)
       ops = []
-      if thin && surf
+      if ribbon
+        two = %w[a b].map { |sd| mt_side_openings(faces, ribbon[sd], idx, normals, pos, ribbon['t']).sort.reverse }
+        # the side that is measured, or the mean of both
+        ops = if facing then two[facing == 'a' ? 0 : 1]
+              elsif two[0].size == two[1].size then two[0].zip(two[1]).map { |x, y| (x + y) / 2.0 }
+              else two.max_by(&:size)
+              end
+      elsif thin && surf
         pick = one_sided ? 0 : (side_a <= side_b ? 1 : -1)
         faces.each_with_index do |f, i|
           c = dot(normals[i], n)
           next unless c.abs > 0.99 && (pick.zero? || (c > 0) == (pick > 0))
-          off = dot(pos[f.vertices.first], n)
-          f.loops.each do |lp|
-            next if lp.outer?
-            filled = lp.edges.any? do |e2|
-              e2.faces.any? do |g|
-                j = idx[g]
-                j && j != i && dot(normals[j], normals[i]).abs > 0.99 && (dot(pos[g.vertices.first], n) - off).abs < FLAT_TOL
-              end
-            end
-            # a recess (a niche): another face of the same side lies behind the hole
-            unless filled
-              vs = lp.vertices
-              ctr = Geom::Point3d.new(vs.inject(0.0) { |s, vx| s + vx.position.x } / vs.size,
-                                      vs.inject(0.0) { |s, vx| s + vx.position.y } / vs.size,
-                                      vs.inject(0.0) { |s, vx| s + vx.position.z } / vs.size)
-              filled = faces.each_with_index.any? do |g, j|
-                next false if j == i || dot(normals[j], normals[i]) < 0.99
-                g.classify_point(ctr.project_to_plane(g.plane)) == Sketchup::Face::PointInside
-              end
-            end
-            ops << mt_loop_area(lp, pos) * IN2_TO_M2 unless filled
-          end
+          ops.concat(mt_holes(faces, i, idx, normals, pos, t))
           mt_notches(f.outer_loop, pos, u, v, lo1, hi1, lo2, hi2).each { |x| ops << x * IN2_TO_M2 }
         end
+      end
+      unless ops.empty?
         small = ops.select { |x| x < ctx['min_ded'] - 1e-6 }
         targets = ['os']
         targets << 'op' if in_plan
-        targets << 'ow' if upright && !curved
+        targets << 'ow' if ribbon || (upright && !curved)
         targets.each do |pfx|
           a["#{pfx}_n"] += ops.size
           a["#{pfx}_a"] += ops.inject(0.0) { |s, x| s + x }
@@ -1832,6 +2472,9 @@ module KhuongDoan
       end
       if thin && owner && owner.get_attribute('su_mcp', 'part') == 'reveal'
         a['reveal'] += one # a lining create_room put in an opening: a reveal, whichever way it lies
+      elsif ribbon
+        a['sheet'] += one
+        a['wall'] += one
       elsif thin
         if upright && curved && !open_skin
           one = side / 2.0
@@ -1873,11 +2516,25 @@ module KhuongDoan
         end
       end
       # walls remembered for the doors and windows standing in them (mt_uncut)
-      if thin && upright && !curved && one > 0.5 && !ctx['open_codes'].include?(code) &&
+      inv = begin
+        tr.inverse
+      rescue ArgumentError
+        nil # SketchUp 2026 raises on an object squeezed flat (scale 0)
+      end
+      if inv && thin && upright && !curved && one > 0.5 && !ctx['open_codes'].include?(code) &&
          (ctx['walls'].size < 5000 || !(ctx['capped']['walls'] = true))
         ctx['walls'] << { 'acc' => a, 'label' => label.call, 'n' => n, 'lo0' => lo0, 'hi0' => hi0, 'u' => u, 'lo1' => lo1, 'hi1' => hi1,
-                          'v' => v, 'lo2' => lo2, 'hi2' => hi2, 'inv' => tr.inverse,
+                          'v' => v, 'lo2' => lo2, 'hi2' => hi2, 'inv' => inv,
                           'faces' => (0...faces.size).select { |i| dot(normals[i], n).abs > 0.99 }.map { |i| [faces[i], dot(pos[faces[i].vertices.first], n)] } }
+      end
+      if inv && ribbon && !ctx['open_codes'].include?(code)
+        %w[a b].map { |sd| ribbon[sd] }.max_by { |l| l.inject(0.0) { |s, i| s + areas[i] } }.each do |i|
+          next unless areas[i] > 0.1 && (ctx['walls'].size < 5000 || !(ctx['capped']['walls'] = true))
+          al, az, s0, s1, z0, z1 = mt_flat(faces[i], normals[i], pos)
+          off = dot(pos[faces[i].vertices.first], normals[i])
+          ctx['walls'] << { 'acc' => a, 'label' => label.call, 'n' => normals[i], 'lo0' => off - ribbon['t'], 'hi0' => off + ribbon['t'],
+                            'u' => al, 'lo1' => s0, 'hi1' => s1, 'v' => az, 'lo2' => z0, 'hi2' => z1, 'inv' => inv, 'faces' => [[faces[i], off]] }
+        end
       end
       if ctx['detail'] && (a['pieces'].size < 300 || !(ctx['capped']['pieces'] = true))
         a['pieces'] << label.call.merge(
@@ -2398,7 +3055,7 @@ module KhuongDoan
       end
       out = []
       pages = model.pages.select { |pg| only.nil? || only.include?(nfc(pg.name)) }
-      pages.each { |pg| out << cam.call(utf8(pg.name), pg.camera, pg.layers.map { |l| utf8(l.name) }) }
+      pages.each { |pg| out << cam.call(utf8(pg.name), pg.camera, (pg.layers || []).map { |l| utf8(l.name) }) } # layers: nil when the scene does not keep tag visibility
       if current || out.empty?
         out << cam.call('Current view', view.camera, model.layers.reject(&:visible?).map { |l| utf8(l.name) })
       end
@@ -2415,6 +3072,684 @@ module KhuongDoan
           'plan_size' => o['plan'].map { |v| to_mm(v).round(1) }, 'yaw' => (Math.atan2(a.y, a.x) * 180 / Math::PI).round(2),
           'bottom' => to_mm(o['zmin']).round(1), 'top' => to_mm(o['zmax']).round(1) }
       end
+    end
+
+    # ------------------------------------------------------------------
+    # export_web_walk: the visible model as glTF 2.0 (model/scene.gltf + scene.bin + tex/) for the web viewer the server
+    # writes next to it. Metres, Y up. Geometry is merged by material in world space (few draw calls); a component placed
+    # WW_INSTANCE_MIN times or more is written once and placed with EXT_mesh_gpu_instancing (unless a placement is mirrored
+    # or sheared: those are merged like the rest). Faces get the material they inherit; an inherited texture is mapped at
+    # its model size. Each object under a door tag (code DR, or a tag named door / cua, as in "A-Cua") is written as its
+    # own node marked 'door': the viewer lets the visitor through and opens it. Nothing in the model is changed. Also returns the cameras of the scenes, the rooms, the LT lights and the sun.
+    # lightmap=true: every face also gets its own rectangle in one square atlas (TEXCOORD_1), laid flat on its plane at
+    # one texel density for the whole model, for lighting baked afterwards (Blender); instancing is then off.
+    # ------------------------------------------------------------------
+    WW_INCH = 0.0254
+    WW_INSTANCE_MIN = 4
+    WW_INSTANCE_TRIS = 12
+    # what is tagged as one of these is not a door, whatever its shape (a glass wall, a panel, a headboard)
+    WW_NOT_DOOR = %w[FL SK WL PA CL CO WN GL JN FN LT SN EQ CU DE].freeze
+
+    def self.cmd_export_web_walk(p)
+      dir = p['folder'].to_s
+      raise ArgumentError, 'folder is required (e.g. D:/Web/Showroom)' if dir.empty?
+      closed_model!
+      mdir = File.join(dir, 'model')
+      gltf = File.join(mdir, 'scene.gltf')
+      if File.exist?(gltf) && p['overwrite'] != true
+        raise ArgumentError, "#{gltf} already exists: ask the user, then call again with overwrite=true"
+      end
+      FileUtils.mkdir_p(File.join(mdir, 'tex'))
+      st = { 'ctx' => { 'hidden' => false, 'shown' => {} }, 'mats' => {}, 'mat_list' => [], 'images' => [], 'world' => {},
+             'door_list' => [], 'defs' => {}, 'kids' => {}, 'tris' => {}, 'own' => {}, 'count' => Hash.new(0), 'dir' => mdir, 'doors' => {},
+             'instancing' => p['instancing'] != false, 'coded' => 0 }
+      if p['lightmap'] == true # every surface gets its own place in the lightmap: nothing can be instanced
+        size = (p['lightmap_size'] || 4096).to_i
+        raise ArgumentError, 'lightmap_size must be 1024, 2048, 4096 or 8192' unless [1024, 2048, 4096, 8192].include?(size)
+        st['lm'] = { 'size' => size, 'max' => (p['lightmap_density'] || 40).to_f, 'charts' => [] }
+        st['instancing'] = false
+      end
+      ww_kids(model.entities, st, nil).each { |d, n| st['count'][d] += n }
+      ww_collect(model.entities, IDENTITY, nil, 'solid', st['world'], st, true)
+      stats = ww_write(st, gltf)
+      # textures of an earlier export that this one does not use would be uploaded with the folder
+      used = st['images'].map { |im| File.basename(im['uri']) }
+      Dir.entries(File.join(mdir, 'tex')).each do |f|
+        next if f !~ /\At\d{2,}_/ || used.include?(utf8(f))
+        begin
+          File.delete(File.join(mdir, 'tex', f))
+        rescue SystemCallError
+          nil
+        end
+      end
+      only = p['scenes'].is_a?(Array) && !p['scenes'].empty? ? p['scenes'].map { |x| nfc(x) } : nil
+      # a component's own faces only: what its nested components hold is listed under their names
+      heavy = st['count'].map { |d, n| [utf8(d.name), ww_tris(d, st) && st['own'][d], n] }.select { |x| x[1] * x[2] >= 2000 }
+                         .sort_by { |x| -x[1] * x[2] }.first(8)
+                         .map { |x| { 'component' => x[0], 'triangles' => x[1], 'placements' => x[2] } }
+      rooms = begin
+        rs, = rooms_of_model(light_ctx.merge('objs' => [], 'kids' => {}))
+        rs.reject { |r| r['bounds'].empty? }.map do |r|
+          { 'name' => r['name'], 'level' => r['level'], 'min' => pt_mm(r['bounds'].min), 'max' => pt_mm(r['bounds'].max) }
+        end
+      rescue StandardError
+        []
+      end
+      lights = begin
+        render_lights
+      rescue StandardError
+        []
+      end
+      si = model.shadow_info
+      sun = si['SunDirection']
+      { 'folder' => dir, 'gltf' => gltf, 'title' => utf8(model.title), 'stats' => stats, 'heavy_components' => heavy,
+        'cameras' => render_cameras(only, p['current_view'] == true), 'rooms' => rooms, 'lights' => lights,
+        'sun' => sun ? sun.to_a.map { |v| v.to_f.round(5) } : nil, 'north_angle' => si['NorthAngle'].to_f,
+        'bounds_mm' => bounds_mm(model.bounds),
+        'missing_scenes' => only ? only - model.pages.map { |pg| nfc(pg.name) } : [] }
+    end
+
+    # Visible groups and components below some entities, deep: {definition => placements}. Kept per definition.
+    def self.ww_kids(ents, st, defn)
+      return st['kids'][defn] if defn && st['kids'][defn]
+      out = Hash.new(0)
+      st['kids'][defn] = out if defn # a definition cannot hold itself, but never loop
+      ents.each do |e|
+        next unless mt_container?(e) && mt_visible?(e, st['ctx'])
+        d = e.definition
+        out[d] += 1
+        ww_kids(d.entities, st, d).each { |k, n| out[k] += n }
+      end
+      out
+    end
+
+    # Triangles of one placement of a definition, deep (counted from the loops, without building the meshes).
+    def self.ww_tris(d, st)
+      return st['tris'][d] if st['tris'][d]
+      st['tris'][d] = 0
+      own = 0
+      n = 0
+      d.entities.each do |e|
+        if e.is_a?(Sketchup::Face)
+          own += e.loops.inject(0) { |s, l| s + l.vertices.size } + 2 * (e.loops.size - 1) - 2 unless e.hidden?
+        elsif mt_container?(e) && mt_visible?(e, st['ctx'])
+          n += ww_tris(e.definition, st)
+        end
+      end
+      st['own'][d] = own
+      st['tris'][d] = n + own
+    end
+
+    # The box of a component that has the shape of a door leaf or of a gate, in a model whose doors carry no tag:
+    # upright, at most 0.1 m thick, 1.9 to 3.2 m tall and 0.6 to 1.25 m wide (a leaf) or 0.9 to 1.9 m tall and 0.7 to
+    # 4.6 m wide (a gate, taken whole with its frame: a wide one slides). nil for anything else. The box is the object's own (corner and three edges, glTF axes).
+    def self.ww_guess_door(d, wt)
+      db = d.bounds
+      return nil if db.empty?
+      c0 = db.corner(0).transform(wt)
+      edges = [1, 2, 4].map { |i| db.corner(i).transform(wt) - c0 }
+      sizes = edges.map { |v| v.length.to_f * WW_INCH }
+      return nil if sizes.min < 1e-6 || sizes.min > 0.1
+      up = [0, 1, 2].max_by { |i| edges[i].z.to_f.abs * WW_INCH / sizes[i] }
+      return nil if edges[up].z.to_f.abs * WW_INCH / sizes[up] < 0.97
+      h = sizes[up]
+      w = ([0, 1, 2] - [up]).map { |i| sizes[i] }.max
+      return nil unless (h >= 1.9 && h <= 3.2 && w >= 0.6 && w <= 1.25) || (h >= 0.9 && h < 1.9 && w >= 0.7 && w <= 4.6)
+      g = lambda { |v| [(v.x.to_f * WW_INCH).round(4), (v.z.to_f * WW_INCH).round(4), (-v.y.to_f * WW_INCH).round(4)] }
+      { 'o' => g.call(c0), 'x' => g.call(edges[0]), 'y' => g.call(edges[1]), 'z' => g.call(edges[2]) }
+    end
+
+    # Does a component hold a door (by tag, name or shape) somewhere inside? Such a component is not instanced: its
+    # doors must become nodes of their own.
+    def self.ww_has_door?(d, st)
+      c = (st['has_door'] ||= {})
+      return c[d] if c.key?(d)
+      c[d] = false
+      c[d] = d.entities.any? do |k|
+        next false unless mt_container?(k) && mt_visible?(k, st['ctx'])
+        ww_door?(k, st) || !ww_guess_door(k.definition, k.transformation).nil? || ww_has_door?(k.definition, st)
+      end
+    end
+
+    # A door leaf is its own node, in world space, so the viewer can swing or slide it. A door-tagged object wider than
+    # a door (all the doors of a house in one group) is taken apart: each object inside it is looked at in turn, and
+    # its loose faces stay part of the building.
+    def self.ww_door_split(name, d, wt, mat, sink, st, depth)
+      kids = d.entities.select { |k| mt_container?(k) && mt_visible?(k, st['ctx']) }
+      db = d.bounds
+      # the object's own box in the world (it may stand at any angle): corner, and its three edges, in glTF axes
+      g = lambda { |v| [(v.x.to_f * WW_INCH).round(4), (v.z.to_f * WW_INCH).round(4), (-v.y.to_f * WW_INCH).round(4)] }
+      obb = nil
+      sizes = [0.0, 0.0, 0.0]
+      walkable = false
+      unless db.empty?
+        c0 = db.corner(0).transform(wt)
+        edges = [1, 2, 4].map { |i| db.corner(i).transform(wt) - c0 }
+        sizes = edges.map { |v| v.length.to_f * WW_INCH }
+        obb = { 'o' => g.call(c0), 'x' => g.call(edges[0]), 'y' => g.call(edges[1]), 'z' => g.call(edges[2]) }
+        if sizes.min > 1e-6
+          # a panel a person could walk through: upright, 1.8 m or taller, 0.55 to 4.6 m wide, at most 0.2 m thick
+          up = [0, 1, 2].max_by { |i| edges[i].z.to_f.abs * WW_INCH / sizes[i] }
+          flat = ([0, 1, 2] - [up]).map { |i| sizes[i] }.sort
+          walkable = edges[up].z.to_f.abs * WW_INCH / sizes[up] >= 0.95 && sizes[up] >= 1.8 && flat[1] >= 0.55 &&
+                     flat[1] <= 4.6 && flat[0] <= 0.2
+        end
+      end
+      # one leaf: a thin panel (whatever is inside it moves with it), or something with nothing inside to take apart
+      panel = sizes.min <= 0.16 && sizes.max <= 4.6
+      if kids.empty? || panel || depth >= 5
+        unless walkable # a frame, a sill, a handle: part of the building, not something to open
+          ww_collect(d.entities, wt, mat, 'solid', sink, st, false)
+          return
+        end
+        leaf = { 'name' => name, 'prims' => {}, 'obb' => obb }
+        st['door_list'] << leaf
+        ww_collect(d.entities, wt, mat, 'door', leaf['prims'], st, false)
+        return
+      end
+      nx = nil
+      d.entities.each do |f|
+        next unless f.is_a?(Sketchup::Face) && !f.hidden? && layer_shown?(f.layer, st['ctx'])
+        nx ||= ww_normal_xf(wt)
+        ww_face(f, wt, nx, mat, 'solid', sink, st)
+      end
+      kids.each do |k|
+        kd = k.definition
+        ww_door_split(utf8(k.name.to_s.empty? ? kd.name : k.name), kd, wt * k.transformation, k.material || mat, sink, st, depth + 1)
+      end
+    end
+
+    # A door by its tag (code DR, or a tag named door / cua, as in "A-Cua") or, in a model without such tags, by the
+    # name of the component or of the placed object ("cua chinh 1.4m", "Door 900"). Windows ("cua so") are not doors.
+    def self.ww_door?(e, st)
+      c = st['doors']
+      l = e.layer
+      unless untagged?(l)
+        c[l] = ww_door_name?(l.name) || tag_code(utf8(l.name))[0] == 'DR' unless c.key?(l)
+        return true if c[l]
+      end
+      d = e.definition
+      c[d] = !d.group? && ww_door_name?(d.name) unless c.key?(d)
+      c[d] || (!e.name.to_s.empty? && ww_door_name?(e.name))
+    end
+
+    def self.ww_door_name?(name)
+      n = nfc(name).downcase
+      return false if n =~ /window|cua\s*so|c\u1EEDa\s*s\u1ED5/
+      n =~ /(\A|[^a-z])(doors?|cua|c\u1EEDa)(\z|[^a-z\u00C0-\u1EF9])/ ? true : false
+    end
+
+    # Faces go to sink ({[material index, category] => batch}) in the space tr leads to; top: sink is the world.
+    def self.ww_collect(ents, tr, inherited, cat, sink, st, top)
+      nx = nil
+      ents.each do |e|
+        if e.is_a?(Sketchup::Face)
+          next if e.hidden? || !layer_shown?(e.layer, st['ctx'])
+          nx ||= ww_normal_xf(tr)
+          ww_face(e, tr, nx, inherited, cat, sink, st)
+        elsif mt_container?(e)
+          next unless mt_visible?(e, st['ctx'])
+          d = e.definition
+          mat = e.material || inherited
+          ecat = cat == 'door' || ww_door?(e, st) ? 'door' : cat
+          coded = !untagged?(e.layer) && WW_NOT_DOOR.include?(tag_code(utf8(e.layer.name))[0])
+          st['coded'] += 1 if coded
+          wt = tr * e.transformation
+          trs = nil
+          if top && st['instancing'] && st['count'][d] >= WW_INSTANCE_MIN && ww_tris(d, st) >= WW_INSTANCE_TRIS &&
+             !ww_has_door?(d, st)
+            trs = ww_trs(wt)
+          end
+          guess = top && ecat != 'door' && st['coded'] == 0 ? ww_guess_door(d, wt) : nil
+          if guess
+            # no door tag, but the shape of a door leaf or a gate: its own node; the viewer checks that a person
+            # could walk through there before it lets the visitor open it
+            leaf = { 'name' => utf8(e.name.to_s.empty? ? d.name : e.name), 'prims' => {}, 'obb' => guess, 'guess' => true }
+            st['door_list'] << leaf
+            ww_collect(d.entities, wt, mat, 'door', leaf['prims'], st, false)
+          elsif top && ecat == 'door' && cat != 'door'
+            ww_door_split(utf8(e.name.to_s.empty? ? d.name : e.name), d, wt, mat, sink, st, 0)
+          elsif trs
+            key = [d, mat, ecat]
+            rec = st['defs'][key]
+            unless rec
+              rec = st['defs'][key] = { 'name' => utf8(d.name), 'cat' => ecat, 'prims' => {}, 'trs' => [] }
+              ww_collect(d.entities, IDENTITY, mat, ecat, rec['prims'], st, false)
+            end
+            rec['trs'] << trs
+          else
+            ww_collect(d.entities, wt, mat, ecat, sink, st, top)
+          end
+          st['coded'] -= 1 if coded
+        end
+      end
+    end
+
+    # Normals follow the cofactor matrix of the transformation (right under non-uniform scale); a mirrored one turns
+    # the triangles round. [9 cofactors by row, mirrored?]
+    def self.ww_normal_xf(tr)
+      a = tr.to_a.map(&:to_f)
+      k = [a[5] * a[10] - a[9] * a[6], a[9] * a[2] - a[1] * a[10], a[1] * a[6] - a[5] * a[2],
+           a[8] * a[6] - a[4] * a[10], a[0] * a[10] - a[8] * a[2], a[4] * a[2] - a[0] * a[6],
+           a[4] * a[9] - a[8] * a[5], a[8] * a[1] - a[0] * a[9], a[0] * a[5] - a[4] * a[1]]
+      det = a[0] * k[0] + a[4] * k[1] + a[8] * k[2]
+      k << (det < 0)
+    end
+
+    def self.ww_face(f, tr, nx, inherited, cat, sink, st)
+      own = f.material
+      mat = own || inherited || f.back_material
+      mi = ww_material(mat, st)
+      b = (sink[[mi, cat]] ||= { 'pos' => [], 'nrm' => [], 'uv' => [], 'idx' => [], 'n' => 0 })
+      tex = mat ? mat.texture : nil
+      mesh = f.mesh(tex ? 5 : 4)
+      su = sv = 1.0
+      if tex && !own # an inherited texture: the face has no mapping of its own, its UVs are model inches
+        su = tex.width.to_f
+        sv = tex.height.to_f
+        su = 1.0 if su.abs < 1e-9
+        sv = 1.0 if sv.abs < 1e-9
+      end
+      base = b['n']
+      pos = b['pos']
+      nrm = b['nrm']
+      uv = b['uv']
+      flip = nx[9]
+      sgn = flip ? -1.0 : 1.0
+      n = mesh.count_points
+      1.upto(n) do |i|
+        pt = mesh.point_at(i).transform(tr)
+        pos << pt.x.to_f * WW_INCH << pt.z.to_f * WW_INCH << -pt.y.to_f * WW_INCH
+        v = mesh.normal_at(i)
+        vx = v.x.to_f
+        vy = v.y.to_f
+        vz = v.z.to_f
+        x = (nx[0] * vx + nx[1] * vy + nx[2] * vz) * sgn
+        y = (nx[3] * vx + nx[4] * vy + nx[5] * vz) * sgn
+        z = (nx[6] * vx + nx[7] * vy + nx[8] * vz) * sgn
+        l = Math.sqrt(x * x + y * y + z * z)
+        l = 1.0 if l < 1e-12
+        nrm << x / l << z / l << -y / l
+        next unless tex
+        q = mesh.uv_at(i, true)
+        w = q.z.to_f
+        w = 1.0 if w.abs < 1e-9
+        uv << q.x.to_f / w / su << 1.0 - q.y.to_f / w / sv
+      end
+      idx = b['idx']
+      first = idx.size
+      mesh.polygons.each do |poly|
+        1.upto(poly.size - 2) do |k| # triangles; a larger polygon as a fan
+          i0 = poly[0].abs - 1 + base
+          i1 = poly[k].abs - 1 + base
+          i2 = poly[k + 1].abs - 1 + base
+          flip ? (idx << i0 << i2 << i1) : (idx << i0 << i1 << i2)
+        end
+      end
+      b['n'] = base + n
+      ww_chart(b, base, n, first, st['lm']) if st['lm']
+    end
+
+    # The lightmap chart of one face: its points laid flat on its plane, in metres (ww_pack places it in the atlas).
+    def self.ww_chart(b, base, n, first, lm)
+      pos = b['pos']
+      idx = b['idx']
+      nx = ny = nz = 0.0
+      t = first
+      while t < idx.size # the plane from the triangles of the face (they all turn the same way)
+        a = idx[t] * 3
+        c = idx[t + 1] * 3
+        d = idx[t + 2] * 3
+        ux = pos[c] - pos[a]
+        uy = pos[c + 1] - pos[a + 1]
+        uz = pos[c + 2] - pos[a + 2]
+        vx = pos[d] - pos[a]
+        vy = pos[d + 1] - pos[a + 1]
+        vz = pos[d + 2] - pos[a + 2]
+        nx += uy * vz - uz * vy
+        ny += uz * vx - ux * vz
+        nz += ux * vy - uy * vx
+        t += 3
+      end
+      l = Math.sqrt(nx * nx + ny * ny + nz * nz)
+      if l < 1e-12
+        nx = 0.0
+        ny = 1.0
+        nz = 0.0
+      else
+        nx /= l
+        ny /= l
+        nz /= l
+      end
+      # u: across the axis the plane faces least, so a wall's chart stands upright and a floor's follows the axes
+      ax = nx.abs
+      ay = ny.abs
+      az = nz.abs
+      if ay >= ax && ay >= az
+        ux = 1.0 - nx * nx
+        uy = -nx * ny
+        uz = -nx * nz
+      else
+        ux = -ny * nx
+        uy = 1.0 - ny * ny
+        uz = -ny * nz
+      end
+      l = Math.sqrt(ux * ux + uy * uy + uz * uz)
+      ux /= l
+      uy /= l
+      uz /= l
+      vx = ny * uz - nz * uy
+      vy = nz * ux - nx * uz
+      vz = nx * uy - ny * ux
+      uv = (b['uv2'] ||= [])
+      u0 = v0 = Float::INFINITY
+      u1 = v1 = -Float::INFINITY
+      base.upto(base + n - 1) do |i|
+        o = i * 3
+        u = pos[o] * ux + pos[o + 1] * uy + pos[o + 2] * uz
+        v = pos[o] * vx + pos[o + 1] * vy + pos[o + 2] * vz
+        uv << u << v
+        u0 = u if u < u0
+        u1 = u if u > u1
+        v0 = v if v < v0
+        v1 = v if v > v1
+      end
+      lm['charts'] << [uv, base, n, u0, v0, u1 - u0, v1 - v0] if n > 0
+    end
+
+    # Rows of charts, tallest first, in a square of size texels at d texels a metre; each chart keeps two texels of
+    # margin on every side (the bake spreads into them, so filtering never reaches a neighbour). false when they do not fit. place: the position and inner size go into the chart.
+    def self.ww_shelf(charts, size, d, place)
+      x = y = row = 0
+      charts.each do |c|
+        cw = [(c[5] * d).ceil, 1].max + 4
+        ch = [(c[6] * d).ceil, 1].max + 4
+        return false if cw > size
+        if x + cw > size
+          x = 0
+          y += row
+          row = 0
+        end
+        return false if y + ch > size
+        if place
+          c[7] = x
+          c[8] = y
+          c[9] = cw - 4
+          c[10] = ch - 4
+        end
+        x += cw
+        row = ch if ch > row
+      end
+      place ? (y + row).to_f / size : true
+    end
+
+    # Places every chart in the atlas at the highest texel density that fits (at most lm['max'] texels a metre) and
+    # turns the flat coordinates into atlas coordinates: the points of a chart span the centres of its texels.
+    def self.ww_pack(lm)
+      size = lm['size']
+      charts = lm['charts'].sort_by { |c| -c[6] }
+      d = lm['max']
+      unless ww_shelf(charts, size, d, false)
+        lo = 0.0
+        hi = d
+        18.times do
+          mid = (lo + hi) / 2
+          ww_shelf(charts, size, mid, false) ? lo = mid : hi = mid
+        end
+        d = lo
+        if d <= 0.0 || !ww_shelf(charts, size, d, false)
+          raise ArgumentError, "The model has too many faces (#{charts.size}) for a lightmap of #{size} px: use a larger lightmap_size or hide small objects."
+        end
+      end
+      fill = ww_shelf(charts, size, d, true)
+      charts.each do |uv, base, n, u0, v0, w, h, x, y, cw, ch|
+        base.upto(base + n - 1) do |i|
+          o = i * 2
+          fu = w > 1e-9 ? (uv[o] - u0) / w : 0.5
+          fv = h > 1e-9 ? (uv[o + 1] - v0) / h : 0.5
+          uv[o] = (x + 2.5 + fu * (cw - 1)) / size
+          uv[o + 1] = (y + 2.5 + fv * (ch - 1)) / size
+        end
+      end
+      { 'size' => size, 'texels_per_m' => d.round(2), 'charts' => charts.size, 'rows_used' => fill.round(3) }
+    end
+
+    def self.ww_material(mat, st)
+      return st['mats'][mat] if st['mats'].key?(mat)
+      st['mats'][mat] = st['mat_list'].size
+      st['mat_list'] << nil # keeps the index while the texture is written
+      st['mat_list'][st['mats'][mat]] = ww_material_json(mat, st)
+      st['mats'][mat]
+    end
+
+    def self.ww_material_json(mat, st)
+      unless mat
+        return { 'name' => 'default', 'doubleSided' => true,
+                 'pbrMetallicRoughness' => { 'baseColorFactor' => [0.8, 0.8, 0.8, 1.0], 'metallicFactor' => 0.0, 'roughnessFactor' => 0.8 } }
+      end
+      alpha = mat.alpha.to_f
+      pbr = { 'metallicFactor' => 0.0, 'roughnessFactor' => alpha < 0.999 ? 0.08 : 0.7 }
+      begin # photoreal materials, SketchUp 2025+
+        pbr['roughnessFactor'] = mat.roughness_factor.to_f.round(3) if mat.respond_to?(:roughness_enabled?) && mat.roughness_enabled?
+        pbr['metallicFactor'] = mat.metallic_factor.to_f.round(3) if mat.respond_to?(:metallic_enabled?) && mat.metallic_enabled?
+      rescue StandardError
+        nil
+      end
+      tex = mat.texture
+      img = tex ? ww_texture(mat, tex, st) : nil
+      if img
+        pbr['baseColorFactor'] = [1.0, 1.0, 1.0, alpha.round(3)]
+        pbr['baseColorTexture'] = { 'index' => img }
+      else
+        c = mat.color
+        lin = lambda do |v|
+          v /= 255.0
+          (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055)**2.4).round(4)
+        end
+        pbr['baseColorFactor'] = [lin.call(c.red), lin.call(c.green), lin.call(c.blue), alpha.round(3)]
+      end
+      j = { 'name' => utf8(mat.display_name), 'doubleSided' => true, 'pbrMetallicRoughness' => pbr }
+      if alpha < 0.999
+        j['alphaMode'] = 'BLEND'
+      elsif img && mat.use_alpha?
+        j['alphaMode'] = 'MASK'
+        j['alphaCutoff'] = 0.5
+      end
+      j
+    end
+
+    # The texture image as a file in model/tex (with the colour shift of a colourised material). Index, or nil.
+    def self.ww_texture(mat, tex, st)
+      name = File.basename(utf8(tex.filename).tr('\\', '/'))
+      ext = File.extname(name).downcase
+      ext = '.png' unless %w[.jpg .jpeg .png].include?(ext)
+      file = format('t%02d_%s%s', st['images'].size, File.basename(name, '.*').gsub(/[^A-Za-z0-9_-]/, '_')[0, 40], ext)
+      path = File.join(st['dir'], 'tex', file)
+      ok = begin
+        mat.materialType == 2 ? tex.write(path, true) : tex.write(path)
+      rescue ArgumentError
+        tex.write(path)
+      end
+      return nil unless ok && File.exist?(path)
+      st['images'] << { 'uri' => "tex/#{file}", 'px' => [tex.image_width, tex.image_height], 'bytes' => File.size(path) }
+      st['images'].size - 1
+    rescue StandardError
+      nil
+    end
+
+    # Translation, rotation (quaternion x y z w) and scale of a placement in glTF axes; nil when it is mirrored or
+    # sheared (EXT_mesh_gpu_instancing cannot hold those).
+    def self.ww_trs(wt)
+      a = wt.to_a.map(&:to_f)
+      w = a[15].abs < 1e-12 ? 1.0 : a[15]
+      c = [[a[0], a[1], a[2]], [a[4], a[5], a[6]], [a[8], a[9], a[10]]].map { |v| v.map { |x| x / w } }
+      s = c.map { |v| Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) }
+      return nil if s.min < 1e-9
+      r = [0, 1, 2].map { |i| c[i].map { |x| x / s[i] } }
+      dot = lambda { |u, v| u[0] * v[0] + u[1] * v[1] + u[2] * v[2] }
+      return nil if dot.call(r[0], r[1]).abs > 1e-4 || dot.call(r[0], r[2]).abs > 1e-4 || dot.call(r[1], r[2]).abs > 1e-4
+      cr = [r[0][1] * r[1][2] - r[0][2] * r[1][1], r[0][2] * r[1][0] - r[0][0] * r[1][2], r[0][0] * r[1][1] - r[0][1] * r[1][0]]
+      return nil if dot.call(cr, r[2]) < 0
+      g = lambda { |v| [v[0], v[2], -v[1]] } # SketchUp axes (Z up) to glTF axes (Y up)
+      [[a[12] / w * WW_INCH, a[14] / w * WW_INCH, -a[13] / w * WW_INCH],
+       ww_quat(g.call(r[0]), g.call(r[2]), g.call(r[1]).map { |x| -x }), [s[0], s[2], s[1]]]
+    end
+
+    # Quaternion [x, y, z, w] of the rotation whose columns are c0, c1, c2.
+    def self.ww_quat(c0, c1, c2)
+      m00 = c0[0]
+      m10 = c0[1]
+      m20 = c0[2]
+      m01 = c1[0]
+      m11 = c1[1]
+      m21 = c1[2]
+      m02 = c2[0]
+      m12 = c2[1]
+      m22 = c2[2]
+      t = m00 + m11 + m22
+      q = if t > 0
+            s = Math.sqrt(t + 1.0) * 2
+            [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, s / 4]
+          elsif m00 > m11 && m00 > m22
+            s = Math.sqrt(1.0 + m00 - m11 - m22) * 2
+            [s / 4, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+          elsif m11 > m22
+            s = Math.sqrt(1.0 + m11 - m00 - m22) * 2
+            [(m01 + m10) / s, s / 4, (m12 + m21) / s, (m02 - m20) / s]
+          else
+            s = Math.sqrt(1.0 + m22 - m00 - m11) * 2
+            [(m02 + m20) / s, (m12 + m21) / s, s / 4, (m10 - m01) / s]
+          end
+      l = Math.sqrt(q.inject(0.0) { |sum, v| sum + v * v })
+      q.map { |v| v / l }
+    end
+
+    # Writes scene.gltf and scene.bin from the collected batches. Returns the figures of the export.
+    def self.ww_write(st, gltf)
+      lightmap = st['lm'] ? ww_pack(st['lm']) : nil
+      bin = []
+      off = 0
+      views = []
+      accs = []
+      lo = [Float::INFINITY] * 3
+      hi = [-Float::INFINITY] * 3
+      add = lambda do |data, fmt, type, comp, target, bounds|
+        s = data.pack(fmt)
+        v = { 'buffer' => 0, 'byteOffset' => off, 'byteLength' => s.bytesize }
+        v['target'] = target if target
+        views << v
+        bin << s
+        off += s.bytesize
+        width = { 'SCALAR' => 1, 'VEC2' => 2, 'VEC3' => 3, 'VEC4' => 4 }[type]
+        acc = { 'bufferView' => views.size - 1, 'componentType' => comp, 'count' => data.size / width, 'type' => type }
+        if bounds
+          mn = [Float::INFINITY] * 3
+          mx = [-Float::INFINITY] * 3
+          i = 0
+          n = data.size
+          while i < n
+            3.times do |k|
+              x = data[i + k]
+              mn[k] = x if x < mn[k]
+              mx[k] = x if x > mx[k]
+            end
+            i += 3
+          end
+          # the values as 32-bit floats, as they are stored (the bounds must hold what is in the buffer)
+          acc['min'] = mn.pack('e3').unpack('e3')
+          acc['max'] = mx.pack('e3').unpack('e3')
+          3.times do |k|
+            lo[k] = mn[k] if mn[k] < lo[k]
+            hi[k] = mx[k] if mx[k] > hi[k]
+          end
+        end
+        accs << acc
+        accs.size - 1
+      end
+      tris = 0
+      verts = 0
+      prim = lambda do |key, b|
+        next nil if b['idx'].empty?
+        attrs = { 'POSITION' => add.call(b['pos'], 'e*', 'VEC3', 5126, 34_962, true),
+                  'NORMAL' => add.call(b['nrm'], 'e*', 'VEC3', 5126, 34_962, false) }
+        attrs['TEXCOORD_0'] = add.call(b['uv'], 'e*', 'VEC2', 5126, 34_962, false) if b['n'] > 0 && b['uv'].size == b['n'] * 2
+        if lightmap && b['uv2'] && b['uv2'].size == b['n'] * 2
+          attrs['TEXCOORD_1'] = add.call(b['uv2'], 'e*', 'VEC2', 5126, 34_962, false)
+          attrs['TEXCOORD_0'] ||= attrs['TEXCOORD_1'] # importers stop at the first missing set; an untextured material ignores it
+        end
+        verts += b['n']
+        { 'attributes' => attrs, 'indices' => add.call(b['idx'], 'V*', 'SCALAR', 5125, 34_963, false), 'material' => key[0], 'mode' => 4 }
+      end
+      meshes = []
+      nodes = []
+      st['world'].each do |key, b|
+        pr = prim.call(key, b)
+        next unless pr
+        tris += b['idx'].size / 3
+        meshes << { 'name' => "#{key[1]} #{st['mat_list'][key[0]]['name']}", 'primitives' => [pr] }
+        nodes << { 'name' => meshes.last['name'], 'mesh' => meshes.size - 1, 'extras' => { 'cat' => key[1] } }
+      end
+      doors = 0
+      st['door_list'].each do |leaf|
+        own = 0
+        prims = leaf['prims'].map do |key, b|
+          pr = prim.call(key, b)
+          own += b['idx'].size / 3 if pr
+          pr
+        end.compact
+        next if prims.empty?
+        tris += own
+        doors += 1
+        meshes << { 'name' => leaf['name'], 'primitives' => prims }
+        extras = { 'cat' => 'door', 'leaf' => true }
+        extras['obb'] = leaf['obb'] if leaf['obb']
+        extras['guess'] = true if leaf['guess']
+        nodes << { 'name' => leaf['name'], 'mesh' => meshes.size - 1, 'extras' => extras }
+      end
+      merged = nodes.size
+      drawn = tris
+      placed = 0
+      st['defs'].each_value do |rec|
+        own = 0
+        prims = rec['prims'].map do |key, b|
+          pr = prim.call(key, b)
+          own += b['idx'].size / 3 if pr
+          pr
+        end.compact
+        next if prims.empty?
+        n = rec['trs'].size
+        tris += own
+        drawn += own * n
+        placed += n
+        meshes << { 'name' => rec['name'], 'primitives' => prims }
+        inst = { 'TRANSLATION' => add.call(rec['trs'].map { |t| t[0] }.flatten, 'e*', 'VEC3', 5126, nil, false),
+                 'ROTATION' => add.call(rec['trs'].map { |t| t[1] }.flatten, 'e*', 'VEC4', 5126, nil, false),
+                 'SCALE' => add.call(rec['trs'].map { |t| t[2] }.flatten, 'e*', 'VEC3', 5126, nil, false) }
+        nodes << { 'name' => rec['name'], 'mesh' => meshes.size - 1, 'extras' => { 'cat' => rec['cat'], 'count' => n },
+                   'extensions' => { 'EXT_mesh_gpu_instancing' => { 'attributes' => inst } } }
+      end
+      raise ArgumentError, 'Nothing visible to export: the model has no visible face.' if nodes.empty?
+      doc = { 'asset' => { 'version' => '2.0', 'generator' => "SketchUp MCP #{VERSION}" }, 'scene' => 0,
+              'scenes' => [{ 'nodes' => (0...nodes.size).to_a }], 'nodes' => nodes, 'meshes' => meshes,
+              'materials' => st['mat_list'], 'accessors' => accs, 'bufferViews' => views,
+              'buffers' => [{ 'uri' => 'scene.bin', 'byteLength' => off }] }
+      unless st['images'].empty?
+        doc['images'] = st['images'].map { |im| { 'uri' => im['uri'] } }
+        doc['textures'] = (0...st['images'].size).map { |i| { 'source' => i, 'sampler' => 0 } }
+        doc['samplers'] = [{ 'magFilter' => 9729, 'minFilter' => 9987, 'wrapS' => 10_497, 'wrapT' => 10_497 }]
+      end
+      if nodes.size > merged
+        doc['extensionsUsed'] = ['EXT_mesh_gpu_instancing']
+        doc['extensionsRequired'] = ['EXT_mesh_gpu_instancing']
+      end
+      File.open(File.join(File.dirname(gltf), 'scene.bin'), 'wb') { |f| bin.each { |s| f.write(s) } }
+      File.open(gltf, 'wb') { |f| f.write(JSON.generate(doc)) }
+      { 'triangles_stored' => tris, 'triangles_drawn' => drawn, 'vertices' => verts, 'draw_calls' => meshes.inject(0) { |s, m| s + m['primitives'].size },
+        'merged_batches' => merged - doors, 'doors' => doors, 'instanced_components' => nodes.size - merged, 'instanced_placements' => placed,
+        'materials' => st['mat_list'].size, 'textures' => st['images'].size,
+        'texture_bytes' => st['images'].inject(0) { |s, im| s + im['bytes'] },
+        'largest_texture_px' => st['images'].map { |im| im['px'].max }.max,
+        'lightmap' => lightmap, 'bin_bytes' => off, 'min_m' => lo.map { |v| v.round(3) }, 'max_m' => hi.map { |v| v.round(3) } }
     end
 
     def self.cmd_save_model(p)

@@ -124,3 +124,13 @@ BỐ TRÍ NỘI THẤT KHI KHÔNG PHẢI NHÀ THIẾT KẾ (1.8)
   - Chỉ lấy các món trong group đang chọn, mỗi group đang chọn là một món.
   - Những món nào chưa có tên? Chỉ cho tôi vị trí, tôi sẽ đặt tên.
   - Với AutoCAD MCP: chèn D:/Export/noi-that.dxf vào bản vẽ thành block, không phá khối.
+  - Xuất mặt bằng có cả tường, cột, cửa và kính, và cho tôi xem hình. (1.10)
+  - Ký hiệu số 3 là đôn, số 7 là máy in: dùng tên đó và xuất lại. (1.10)
+  - Chỉ lấy phòng họp: các món nằm giữa (0, 0) và (6000, 4000). (1.10)
+  - Xuất mặt tường khi nhìn về hướng bắc trong phòng đó thành mặt đứng, ra D:/Export/phong-hop-bac.dxf. (1.10)
+
+TRANG WEB ĐI DẠO TRONG MÔ HÌNH (1.10)
+  - Xuất mô hình này thành trang web đi dạo vào D:/Web/CanHo và mở bản xem thử trên máy này.
+  - Chỉ dùng các scene "Lối vào", "Phòng khách" và "Bếp" làm góc nhìn, phần điều khiển bằng tiếng Việt.
+  - Mô hình có đủ nhẹ để xem trên điện thoại không? Component nào nặng nhất?
+  - Làm lại với ánh sáng nướng sẵn (máy đã cài Blender), lightmap 2048.
